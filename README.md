@@ -42,6 +42,39 @@ fn fetch(host str, port u16) Net -> Result[(), TlsError] {
 }
 ```
 
+## Which roots `SystemRoots` trusts (0.2.0)
+
+`VerificationMode.SystemRoots`, the default, loads the machine's trust anchors
+from the first source that yields at least one root, and uses that source whole
+(sources are never merged, or a root the owner removed from the OS store would
+come back through the embedded list):
+
+1. **the OS store**: on Windows, the `ROOT` system store (crypt32);
+2. **a system bundle**: the first readable PEM file among
+   `/etc/ssl/certs/ca-certificates.crt`, `/etc/pki/tls/certs/ca-bundle.crt`,
+   `/etc/ssl/ca-bundle.pem`, `/etc/pki/tls/cacert.pem`,
+   `/etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem`, `/etc/ssl/cert.pem`;
+3. **the embedded Mozilla list** (`native/tls_mozilla_roots.h`), always present.
+
+`tls.system_roots()` runs the same loader and reports what it found:
+`SystemRootsInfo { source, detail, count }`, where `detail` names the store or the
+bundle path. Log it at startup; it is the first thing to look at when a handshake
+fails with `CertificateInvalid`.
+
+**What changed from 0.1.x.** Up to 0.1.8 `SystemRoots` meant the embedded list
+only. A root the machine's owner trusts on purpose (a corporate CA, or a security
+product that inspects TLS and installs its own root into the OS store) was
+therefore refused, while the OS and every browser on the machine accepted it.
+To keep the old behaviour, pass the embedded list explicitly as `CustomRoots`.
+
+**Known limit on Windows.** The `ROOT` store holds the roots fetched so far.
+Windows downloads more lazily, when its own verifier meets them. A site chained to
+a root that no program on the machine has needed yet can fail here, although a
+browser would pass.
+
+macOS has no OS-store step (its keychain needs the Security framework); it reads
+`/etc/ssl/cert.pem`.
+
 ## Layout
 
 ```
@@ -55,6 +88,7 @@ nova-tls/
     ├── ffi.nv             extern "C" fn declarations against native/tls_c_shim.c
     ├── error.nv            TlsError (typed error surface)
     ├── config.nv           ClientConfig / ServerConfig / VerificationMode / ClientCertMode
+    ├── roots.nv            system_roots(): where SystemRoots takes its trust anchors
     ├── client.nv           TlsStream.connect (client handshake)
     ├── server.nv           TlsStream.accept (server handshake)
     ├── stream.nv           TlsStream (sans-I/O pump + io.Read/io.Write conformance)

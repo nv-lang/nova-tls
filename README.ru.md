@@ -42,6 +42,39 @@ fn fetch(host str, port u16) Net -> Result[(), TlsError] {
 }
 ```
 
+## Каким корням доверяет `SystemRoots` (0.2.0)
+
+`VerificationMode.SystemRoots`, режим по умолчанию, берёт корневые сертификаты
+машины из первого источника, где нашёлся хотя бы один корень. Этот источник
+используется целиком: источники не смешиваются, иначе корень, который владелец
+убрал из хранилища ОС, вернулся бы через встроенный список.
+
+1. **хранилище ОС**: на Windows системное хранилище `ROOT` (crypt32);
+2. **системный бандл**: первый читаемый PEM-файл из
+   `/etc/ssl/certs/ca-certificates.crt`, `/etc/pki/tls/certs/ca-bundle.crt`,
+   `/etc/ssl/ca-bundle.pem`, `/etc/pki/tls/cacert.pem`,
+   `/etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem`, `/etc/ssl/cert.pem`;
+3. **встроенный список Mozilla** (`native/tls_mozilla_roots.h`), есть всегда.
+
+`tls.system_roots()` запускает тот же загрузчик и сообщает, что нашёл:
+`SystemRootsInfo { source, detail, count }`. В `detail` — имя хранилища или путь к
+бандлу. Пишите это в журнал при старте: при отказе рукопожатия с
+`CertificateInvalid` сюда смотрят первым делом.
+
+**Что изменилось по сравнению с 0.1.x.** До 0.1.8 включительно `SystemRoots`
+означал только встроенный список. Корень, которому владелец машины доверяет
+намеренно (корпоративный CA или антивирус, который проверяет TLS и ставит свой
+корень в хранилище ОС), поэтому отвергался, хотя ОС и все браузеры на машине его
+принимали. Прежнее поведение: передайте встроенный список явно, как `CustomRoots`.
+
+**Известное ограничение на Windows.** В хранилище `ROOT` лежат только корни,
+скачанные до сих пор; остальные Windows докачивает лениво, когда их встречает её
+собственный проверяльщик. Сайт с цепочкой к корню, который ещё не понадобился ни
+одной программе на машине, здесь может не пройти, хотя браузер его пропустит.
+
+На macOS шага хранилища ОС нет (связке ключей нужен Security framework); там
+читается `/etc/ssl/cert.pem`.
+
 ## Структура
 
 ```
@@ -55,6 +88,7 @@ nova-tls/
     ├── ffi.nv             extern "C" fn declarations against native/tls_c_shim.c
     ├── error.nv            TlsError (typed error surface)
     ├── config.nv           ClientConfig / ServerConfig / VerificationMode / ClientCertMode
+    ├── roots.nv            system_roots(): where SystemRoots takes its trust anchors
     ├── client.nv           TlsStream.connect (client handshake)
     ├── server.nv           TlsStream.accept (server handshake)
     ├── stream.nv           TlsStream (sans-I/O pump + io.Read/io.Write conformance)

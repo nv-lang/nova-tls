@@ -1,0 +1,63 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// nova-tls: where SystemRoots takes its trust anchors (roots.nv, the C loader in
+// native/tls_c_shim.c "System trust anchors").
+//
+// The fallback is forced through the skip mask of the SAME loader the handshake
+// uses, not through a copy of it: a test of a copy would stay green while the
+// handshake path broke.
+
+module tls
+
+fn must_roots(skip int) -> SystemRootsInfo {
+    match probe_system_roots(skip) {
+        Ok(info) => info
+        Err(e) => panic("system roots (skip ${skip}): ${e}")
+    }
+}
+
+test "roots: the default source yields roots and names itself" {
+    ro info = must_roots(0)
+    assert(info.count > 0)
+    assert(info.detail.byte_len() > 0)
+}
+
+// The acceptance line of 0.2.0: on Windows the OS store is READ, not skipped. A
+// machine whose ROOT store is empty would fall through to the embedded list, and
+// this test would say so rather than pass on it.
+#cfg(target_os = "windows")
+test "roots: on Windows the OS store is the source, with roots in it" {
+    ro info = must_roots(0)
+    assert(info.source == RootsSource.OsStore)
+    assert(info.count > 0)
+    assert(info.detail == "Windows ROOT store")
+}
+
+// Outside Windows there is no OS store step: the first source is a bundle file,
+// or, on a system without one, the embedded list.
+#cfg(!target_os = "windows")
+test "roots: outside Windows the OS store step yields nothing" {
+    ro info = must_roots(0)
+    assert(info.source != RootsSource.OsStore)
+}
+
+test "roots: with the OS store skipped the loader falls through to a lower source" {
+    ro info = must_roots(1)
+    assert(info.source != RootsSource.OsStore)
+    assert(info.count > 0)
+}
+
+test "roots: with the OS store and the bundle skipped the embedded list is used" {
+    ro info = must_roots(3)
+    assert(info.source == RootsSource.Embedded)
+    // The embedded Mozilla list holds well over a hundred roots; a handful would
+    // mean the PEM parse stopped early.
+    assert(info.count > 100)
+    assert(info.detail == "embedded Mozilla list")
+}
+
+test "roots: system_roots() is the unskipped probe" {
+    match system_roots() {
+        Ok(info) => assert(info.source == must_roots(0).source)
+        Err(e) => panic("system_roots: ${e}")
+    }
+}

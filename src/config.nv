@@ -17,7 +17,7 @@ module tls
 /// Как проверять сертификат сервера (D-блок B плана 116).
 #stable(since = "0.1")
 export type VerificationMode enum
-    | SystemRoots                   // Mozilla root bundle — default
+    | SystemRoots                   // machine roots: OS store, else bundle, else Mozilla list (roots.nv) — default
     | CustomRoots([]u8)             // свой CA-bundle (PEM bytes) — private CA / corp PKI
     | Pinned([][]u8)                // SPKI SHA-256 pinning (32-байтные хеши)
     | InsecureSkipVerify            // принять ЛЮБОЙ серт. ТОЛЬКО тесты

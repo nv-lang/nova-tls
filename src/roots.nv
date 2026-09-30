@@ -1,0 +1,59 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// nova-tls: roots.nv -- where `VerificationMode.SystemRoots` takes its trust anchors.
+//
+// The loader itself is C (native/tls_c_shim.c, "System trust anchors"): the handshake
+// calls it while building the session, and this file only asks the SAME loader what
+// it would load. A second loader in Nova would be a second answer to one question.
+
+module tls
+
+/// Where `SystemRoots` took its trust anchors from, in the order they are tried.
+/// The first source that yields a root is used whole; sources are never merged.
+export type RootsSource enum
+    | OsStore         // the operating system's store (Windows: the ROOT store)
+    | SystemBundle    // a PEM bundle file of the system (`/etc/ssl/certs/...`)
+    | Embedded        // the Mozilla list compiled into this package
+
+/// Lowercase name of the source, for a log line.
+export fn RootsSource @to_str() -> str {
+    match @ {
+        OsStore => "os store"
+        SystemBundle => "system bundle"
+        Embedded => "embedded list"
+    }
+}
+
+/// What `SystemRoots` loads on this machine: the source, its name (the store, or
+/// the path of the bundle file) and how many roots were parsed from it.
+export type SystemRootsInfo {
+    source RootsSource
+    detail str
+    count  int
+}
+
+/// Loads the trust anchors exactly as a `SystemRoots` handshake does and reports
+/// where they came from -- for a startup log line or a diagnosis. Every call reads
+/// the source again; nothing is cached.
+export fn system_roots() -> Result[SystemRootsInfo, TlsError] => probe_system_roots(0)
+
+// skip: 1 skips the OS store, 2 the bundle -- the fallback tests force the lower
+// sources with it. The handshake always passes 0.
+fn probe_system_roots(skip int) -> Result[SystemRootsInfo, TlsError] {
+    const DETAIL_CAP = 256
+    mut source int = 0
+    mut len int = 0
+    mut buf []u8 = []u8.new()
+    buf.resize(DETAIL_CAP, 0 as u8)
+    ro n = unsafe { tls_system_roots_probe(skip, &source, buf.ptr(), DETAIL_CAP, &len) }
+    if n <= 0 {
+        return Err(TlsError.from_shim(n, "system roots"))
+    }
+    ro m = len.clamp(0, DETAIL_CAP)
+    ro detail_bytes []u8 = buf[0..m]
+    ro kind = match source {
+        1 => RootsSource.OsStore
+        2 => RootsSource.SystemBundle
+        _ => RootsSource.Embedded
+    }
+    Ok(SystemRootsInfo { source: kind, detail: detail_bytes.to_str() ?? "", count: n })
+}

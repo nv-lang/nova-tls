@@ -56,6 +56,9 @@ extern "C" fn tls_client_cfg_new() -> CTlsCfgHandle
 extern "C" fn tls_server_cfg_new() -> CTlsCfgHandle
 // VerificationMode.SystemRoots — вкомпилированный Mozilla root bundle.
 extern "C" fn tls_cfg_verify_system(c CTlsCfgHandle) -> int
+// What SystemRoots loads (roots.nv): count or TLS_ERR_*; source 1 OS / 2 bundle /
+// 3 embedded; detail = the source's name. skip: 1 = skip OS store, 2 = skip bundle.
+extern "C" fn tls_system_roots_probe(skip int, out_source *mut int, detail *mut u8, cap int, out_len *mut int) -> int
 // VerificationMode.CustomRoots — CA-bundle из PEM-байтов.
 extern "C" fn tls_cfg_verify_pem(c CTlsCfgHandle, pem *u8, len int) -> int
 // VerificationMode.Pinned — count SPKI-SHA-256 хешей по 32 байта подряд.

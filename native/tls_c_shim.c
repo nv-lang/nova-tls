@@ -34,11 +34,9 @@
  * `tls_read_tls`/`tls_write_tls` are the Nova-side pump's only access to
  * those queues, so mbedTLS never blocks, never touches a file descriptor.
  *
- * VerificationMode.SystemRoots means "bundled Mozilla CA root list" (NOT
- * the OS certificate store) — this is the pre-existing contract from the
- * rustls/webpki-roots backend (see tls_mozilla_roots.h), preserved as-is so
- * behavior (incl. the T4-SystemRoots-NEG self-signed-rejection test) is
- * unchanged across the backend swap.
+ * VerificationMode.SystemRoots means "the machine's trust anchors": the OS
+ * store, else a system PEM bundle, else the bundled Mozilla list (since 0.2.0;
+ * before it, the bundled list only -- see "System trust anchors" below).
  */
 #include "tls_shim.h"
 
@@ -72,6 +70,17 @@
 #include "mbedtls/error.h"
 #include "mbedtls/sha256.h"
 #include "tls_mozilla_roots.h"
+
+#include <stdio.h>
+#if defined(_WIN32)
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+#include <wincrypt.h>
+/* The OS root store (SystemRoots, see "System trust anchors" below). A pragma, not
+ * `[ffi] libs`: that list is one flat list for every platform, and crypt32 exists on
+ * Windows only. */
+#pragma comment(lib, "crypt32.lib")
+#endif
 
 typedef intptr_t nova_int;
 
@@ -546,6 +555,162 @@ void tls_cfg_free(intptr_t c) {
     free(b);
 }
 
+/* ── System trust anchors: OS store -> system bundle -> embedded list ─────────
+ *
+ * VerificationMode.SystemRoots used to mean the embedded Mozilla list ONLY (the
+ * contract inherited from the rustls/webpki-roots backend). That list leaves out
+ * every root the machine's owner trusts on purpose -- a corporate CA, or a security
+ * product that inspects TLS and installs its own root into the OS store. Behind such
+ * a product a client using the embedded list refuses EVERY connection while the OS
+ * and every browser on the machine accept them (measured by claude-limits against
+ * api.anthropic.com, 2026-09-30, intermittently: the product intercepts some
+ * connections and not others).
+ *
+ * The first source that yields at least one root is used, WHOLE -- sources are never
+ * merged, or a root the owner removed from the OS store would come back through the
+ * embedded list:
+ *   1. the OS store      -- Windows: the ROOT system store (crypt32);
+ *   2. a system bundle   -- the first readable PEM file of the known paths below;
+ *   3. the embedded list -- tls_mozilla_roots.h, always there.
+ * CustomRoots remains the way to name a bundle explicitly.
+ *
+ * Known limit on Windows: the ROOT store holds the roots fetched SO FAR; Windows
+ * downloads more lazily, when its own verifier meets them. A site chained to a root
+ * that no program on this machine has needed yet can fail here although a browser
+ * would pass. The same limit is accepted by rustls-native-certs.
+ */
+
+#define NOVA_TLS_ROOTS_OS       1
+#define NOVA_TLS_ROOTS_BUNDLE   2
+#define NOVA_TLS_ROOTS_EMBEDDED 3
+/* skip_mask bits: tests force the fallback with them; the handshake passes 0. */
+#define NOVA_TLS_SKIP_OS        1
+#define NOVA_TLS_SKIP_BUNDLE    2
+
+static size_t _tls_count_roots(const mbedtls_x509_crt *c) {
+    size_t n = 0;
+    for (; c && c->raw.len; c = c->next) { n++; }
+    return n;
+}
+
+/* An empty chain before the next source is tried: a source that parsed nothing may
+ * still have touched the head node. */
+static void _tls_chain_reset(mbedtls_x509_crt *chain) {
+    mbedtls_x509_crt_free(chain);
+    mbedtls_x509_crt_init(chain);
+}
+
+#if defined(_WIN32)
+static size_t _tls_roots_from_os(mbedtls_x509_crt *chain, char *detail, size_t cap) {
+    HCERTSTORE store = CertOpenSystemStoreW(0, L"ROOT");
+    if (!store) { return 0; }
+    PCCERT_CONTEXT ctx = NULL;
+    while ((ctx = CertEnumCertificatesInStore(store, ctx)) != NULL) {
+        /* One root mbedTLS cannot parse (an algorithm it was built without) must
+         * not cost the others: each is parsed on its own and failures are skipped. */
+        if (ctx->dwCertEncodingType & X509_ASN_ENCODING) {
+            (void)mbedtls_x509_crt_parse_der(chain, ctx->pbCertEncoded, ctx->cbCertEncoded);
+        }
+    }
+    CertCloseStore(store, 0);
+    snprintf(detail, cap, "Windows ROOT store");
+    return _tls_count_roots(chain);
+}
+#else
+/* No OS store outside Windows: on Linux the store IS the bundle file, and macOS
+ * ships /etc/ssl/cert.pem (its keychain would need the Security framework). */
+static size_t _tls_roots_from_os(mbedtls_x509_crt *chain, char *detail, size_t cap) {
+    (void)chain; (void)detail; (void)cap;
+    return 0;
+}
+#endif
+
+static const char *const NOVA_TLS_BUNDLE_PATHS[] = {
+    "/etc/ssl/certs/ca-certificates.crt",                /* Debian, Ubuntu, Arch, Gentoo */
+    "/etc/pki/tls/certs/ca-bundle.crt",                  /* Fedora, RHEL 6 */
+    "/etc/ssl/ca-bundle.pem",                            /* openSUSE */
+    "/etc/pki/tls/cacert.pem",                           /* OpenELEC */
+    "/etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem", /* CentOS, RHEL 7+ */
+    "/etc/ssl/cert.pem",                                 /* Alpine, macOS */
+};
+
+/* A bundle larger than this is not a CA bundle; refusing it bounds the allocation. */
+#define NOVA_TLS_BUNDLE_MAX (16 * 1024 * 1024)
+
+static size_t _tls_roots_from_file(mbedtls_x509_crt *chain, const char *path) {
+    FILE *f = fopen(path, "rb");
+    if (!f) { return 0; }
+    size_t n = 0;
+    long size = -1;
+    if (fseek(f, 0, SEEK_END) == 0) { size = ftell(f); }
+    if (size > 0 && size <= NOVA_TLS_BUNDLE_MAX && fseek(f, 0, SEEK_SET) == 0) {
+        unsigned char *buf = (unsigned char *)malloc((size_t)size + 1);
+        if (buf) {
+            if (fread(buf, 1, (size_t)size, f) == (size_t)size) {
+                buf[size] = 0; /* mbedtls_x509_crt_parse wants the PEM NUL-terminated */
+                (void)mbedtls_x509_crt_parse(chain, buf, (size_t)size + 1);
+                n = _tls_count_roots(chain);
+            }
+            free(buf);
+        }
+    }
+    fclose(f);
+    return n;
+}
+
+static size_t _tls_roots_from_bundle(mbedtls_x509_crt *chain, char *detail, size_t cap) {
+    for (size_t i = 0; i < sizeof(NOVA_TLS_BUNDLE_PATHS) / sizeof(NOVA_TLS_BUNDLE_PATHS[0]); i++) {
+        size_t n = _tls_roots_from_file(chain, NOVA_TLS_BUNDLE_PATHS[i]);
+        if (n > 0) {
+            snprintf(detail, cap, "%s", NOVA_TLS_BUNDLE_PATHS[i]);
+            return n;
+        }
+        _tls_chain_reset(chain);
+    }
+    return 0;
+}
+
+/* Fills `chain` from the first source that yields a root. Returns the number of
+ * roots (> 0) or TLS_ERR_INTERNAL; *source and `detail` name where they came from. */
+static int _tls_load_system_roots(mbedtls_x509_crt *chain, int skip_mask, int *source,
+                                  char *detail, size_t cap) {
+    size_t n = 0;
+    if (!(skip_mask & NOVA_TLS_SKIP_OS)) {
+        n = _tls_roots_from_os(chain, detail, cap);
+        if (n > 0) { *source = NOVA_TLS_ROOTS_OS; return (int)n; }
+        _tls_chain_reset(chain);
+    }
+    if (!(skip_mask & NOVA_TLS_SKIP_BUNDLE)) {
+        n = _tls_roots_from_bundle(chain, detail, cap);
+        if (n > 0) { *source = NOVA_TLS_ROOTS_BUNDLE; return (int)n; }
+        _tls_chain_reset(chain);
+    }
+    int rc = mbedtls_x509_crt_parse(chain, (const unsigned char *)NOVA_TLS_MOZILLA_ROOTS_PEM,
+                                    sizeof(NOVA_TLS_MOZILLA_ROOTS_PEM));
+    n = _tls_count_roots(chain);
+    if (rc < 0 || n == 0) { return TLS_ERR_INTERNAL; }
+    *source = NOVA_TLS_ROOTS_EMBEDDED;
+    snprintf(detail, cap, "embedded Mozilla list");
+    return (int)n;
+}
+
+nova_int tls_system_roots_probe(nova_int skip_mask, nova_int *out_source,
+                                uint8_t *detail, nova_int cap, nova_int *out_detail_len) {
+    mbedtls_x509_crt chain;
+    mbedtls_x509_crt_init(&chain);
+    char buf[256] = {0};
+    int source = 0;
+    int n = _tls_load_system_roots(&chain, (int)skip_mask, &source, buf, sizeof(buf));
+    mbedtls_x509_crt_free(&chain);
+    if (out_source) { *out_source = source; }
+    size_t len = strlen(buf);
+    if (out_detail_len) { *out_detail_len = (nova_int)len; }
+    if (detail && cap > 0) {
+        memcpy(detail, buf, len < (size_t)cap ? len : (size_t)cap);
+    }
+    return n;
+}
+
 /* ── Session construction (config builder is CONSUMED — freed either way) ── */
 
 intptr_t tls_client_new(intptr_t c, const uint8_t *sni, intptr_t sni_len, intptr_t *out_err) {
@@ -591,8 +756,9 @@ intptr_t tls_client_new(intptr_t c, const uint8_t *sni, intptr_t sni_len, intptr
 
     if (rc == 0) {
         if (b->verify_mode == NOVA_TLS_VERIFY_SYSTEM) {
-            rc = mbedtls_x509_crt_parse(&s->ca_chain, (const unsigned char *)NOVA_TLS_MOZILLA_ROOTS_PEM,
-                                         sizeof(NOVA_TLS_MOZILLA_ROOTS_PEM));
+            char detail[256];
+            int source = 0;
+            rc = _tls_load_system_roots(&s->ca_chain, 0, &source, detail, sizeof(detail));
             if (rc < 0) {
                 err_code = TLS_ERR_INTERNAL;
             } else {
@@ -949,6 +1115,13 @@ static const char TLS_STUB_MSG[] =
 intptr_t tls_client_cfg_new(void) { return 0; }
 intptr_t tls_server_cfg_new(void) { return 0; }
 nova_int tls_cfg_verify_system(intptr_t c) { (void)c; return TLS_ERR_UNSUPPORTED; }
+nova_int tls_system_roots_probe(nova_int skip_mask, nova_int *out_source,
+                                uint8_t *detail, nova_int cap, nova_int *out_detail_len) {
+    (void)skip_mask; (void)detail; (void)cap;
+    if (out_source) { *out_source = 0; }
+    if (out_detail_len) { *out_detail_len = 0; }
+    return TLS_ERR_UNSUPPORTED;
+}
 nova_int tls_cfg_verify_pem(intptr_t c, const uint8_t *pem, nova_int len) {
     (void)c; (void)pem; (void)len; return TLS_ERR_UNSUPPORTED;
 }

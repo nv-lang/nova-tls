@@ -38,6 +38,11 @@
 intptr_t tls_client_cfg_new(void);
 intptr_t tls_server_cfg_new(void);
 intptr_t tls_cfg_verify_system(intptr_t c);
+/* What SystemRoots loads here: roots count (>0) or TLS_ERR_*; source 1 = OS store,
+ * 2 = system bundle, 3 = embedded list; detail = its name (full length in
+ * *out_detail_len, min(cap, len) copied). skip_mask: 1 = skip OS, 2 = skip bundle. */
+intptr_t tls_system_roots_probe(intptr_t skip_mask, intptr_t* out_source,
+                                uint8_t* detail, intptr_t cap, intptr_t* out_detail_len);
 intptr_t tls_cfg_verify_pem(intptr_t c, const uint8_t* pem, intptr_t len);
 intptr_t tls_cfg_verify_pinned(intptr_t c, const uint8_t* hashes, intptr_t count);
 intptr_t tls_cfg_verify_insecure(intptr_t c);
