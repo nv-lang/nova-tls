@@ -36,7 +36,7 @@ test "T4-Pinned: правильный SPKI-пин — рукопожатие п�
             spawn {
                 ro port = match ch_port.rx.recv() { Some(p) => p, None => 0 as u16 }
                 assert(port > 0)
-                consume conn = TcpStream.connect(SocketAddr.loopback(port))!!
+                consume conn = TcpStream.connect(SocketAddr.loopback(port as int))!!
                 ro pins = Vec[[]u8].of(fixture_pin())
                 ro ccfg = ClientConfig.new("localhost")
                     .verification(VerificationMode.Pinned(pins))
@@ -66,7 +66,7 @@ test "T4-Pinned-NEG: неверный пин — клиент отвергает
             spawn {
                 ro port = match ch_port.rx.recv() { Some(p) => p, None => 0 as u16 }
                 assert(port > 0)
-                consume conn = TcpStream.connect(SocketAddr.loopback(port))!!
+                consume conn = TcpStream.connect(SocketAddr.loopback(port as int))!!
                 ro pins = Vec[[]u8].of(x"00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00")
                 ro ccfg = ClientConfig.new("localhost")
                     .verification(VerificationMode.Pinned(pins))
@@ -102,7 +102,7 @@ test "T4-Pinned: пиннинг заменяет hostname-проверку — �
             spawn {
                 ro port = match ch_port.rx.recv() { Some(p) => p, None => 0 as u16 }
                 assert(port > 0)
-                consume conn = TcpStream.connect(SocketAddr.loopback(port))!!
+                consume conn = TcpStream.connect(SocketAddr.loopback(port as int))!!
                 ro pins = Vec[[]u8].of(fixture_pin())
                 // wrong.example НЕ покрыт сертом, но при Pinned hostname не проверяется.
                 ro ccfg = ClientConfig.new("wrong.example")
@@ -135,7 +135,7 @@ test "T4-SystemRoots-NEG: self-signed серт не в root-роутах → Cer
             spawn {
                 ro port = match ch_port.rx.recv() { Some(p) => p, None => 0 as u16 }
                 assert(port > 0)
-                consume conn = TcpStream.connect(SocketAddr.loopback(port))!!
+                consume conn = TcpStream.connect(SocketAddr.loopback(port as int))!!
                 // Дефолтный ClientConfig.new = SystemRoots (Mozilla bundle) —
                 // самоподписанный серт там отсутствует.
                 ro ccfg = ClientConfig.new("localhost")
@@ -174,7 +174,7 @@ test "T4-ALPN: пересечение выбирает общий протоко
             spawn {
                 ro port = match ch_port.rx.recv() { Some(p) => p, None => 0 as u16 }
                 assert(port > 0)
-                consume conn = TcpStream.connect(SocketAddr.loopback(port))!!
+                consume conn = TcpStream.connect(SocketAddr.loopback(port as int))!!
                 // Клиент предпочитает h2, но принимает http/1.1.
                 ro ccfg = ClientConfig.new("localhost")
                     .verification(VerificationMode.CustomRoots(fixture_cert()))
@@ -208,7 +208,7 @@ test "T4-ALPN-NEG: непересекающиеся списки → handshake f
             spawn {
                 ro port = match ch_port.rx.recv() { Some(p) => p, None => 0 as u16 }
                 assert(port > 0)
-                consume conn = TcpStream.connect(SocketAddr.loopback(port))!!
+                consume conn = TcpStream.connect(SocketAddr.loopback(port as int))!!
                 ro ccfg = ClientConfig.new("localhost")
                     .verification(VerificationMode.CustomRoots(fixture_cert()))
                     .alpn_protocols(["h2"])   // только h2, сервер только http/1.1

@@ -64,7 +64,7 @@ test "smoke: self-signed пара — handshake + шифрованный echo + 
             spawn {
                 ro port = match ch_port.rx.recv() { Some(p) => p, None => 0 as u16 }
                 assert(port > 0)
-                consume conn = TcpStream.connect(SocketAddr.loopback(port))!!
+                consume conn = TcpStream.connect(SocketAddr.loopback(port as int))!!
                 ro ccfg = ClientConfig.new("localhost")
                     .verification(VerificationMode.CustomRoots(fixture_cert()))
                 consume tls = must_tls(TlsStream.connect(conn, ccfg))
@@ -125,7 +125,7 @@ test "NEG-runtime: SNI не совпадает с сертом → HostnameMisma
             spawn {
                 ro port = match ch_port.rx.recv() { Some(p) => p, None => 0 as u16 }
                 assert(port > 0)
-                consume conn = TcpStream.connect(SocketAddr.loopback(port))!!
+                consume conn = TcpStream.connect(SocketAddr.loopback(port as int))!!
                 // Серт покрывает ТОЛЬКО localhost/127.0.0.1 — wrong.example не пройдёт.
                 ro ccfg = ClientConfig.new("wrong.example")
                     .verification(VerificationMode.CustomRoots(fixture_cert()))
