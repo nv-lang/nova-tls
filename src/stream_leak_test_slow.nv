@@ -87,7 +87,7 @@ test "SLOW: [M-187-sustained-live-tls-resource-death] loopback TLS churn — GC-
             ro ch_port = Channel[u16].new(1)
             supervised {
                 spawn {
-                    mut lst = match TcpListener.bind(SocketAddr.loopback(0)) {
+                    consume lst = match TcpListener.bind(SocketAddr.loopback(0)) {
                         Ok(consume l)  => l
                         Err(_) => panic("bind failed")
                     }
@@ -113,7 +113,7 @@ test "SLOW: [M-187-sustained-live-tls-resource-death] loopback TLS churn — GC-
                 }
                 spawn {
                     ro port = match ch_port.rx.recv() { Some(p) => p, None => 0 as u16 }
-                    match TcpStream.connect(SocketAddr.loopback(port)) {
+                    match TcpStream.connect(SocketAddr.loopback(port as int)) {
                         Err(_) => {}
                         Ok(consume tcp) => {
                             ro cfg = ClientConfig.new("localhost")
@@ -143,8 +143,7 @@ test "SLOW: [M-187-sustained-live-tls-resource-death] loopback TLS churn — GC-
             }
         }
         ro slope = (n * sxy - sx * sy) / (n * sxx - sx * sx)
-        println("[M-187] loopback GC-heap slope = " + slope.to_str() + " bytes/iter (threshold " +
-            LEAK_SLOPE_THRESHOLD_BYTES.to_str() + ")")
+        println("[M-187] loopback GC-heap slope = ${slope.to_str()} bytes/iter (threshold ${LEAK_SLOPE_THRESHOLD_BYTES.to_str()})")
         assert(slope < LEAK_SLOPE_THRESHOLD_BYTES)
     }
 }

@@ -1,0 +1,207 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// nova-tls: trust_test.nv — модель доверия сервиса (0.33 «сервис», пп.2–3):
+// system_roots (trust_ref = null) / custom_roots (непустой материал +
+// digest), startup-fingerprint и binding identity.
+//
+// Хелперы fixture_cert/fixture_key/must_tls — из handshake_test.nv (тот же
+// folder-CU модуля tls).
+
+module tls
+
+import std.net.{Net, TcpListener, TcpStream, SocketAddr, real_net}
+
+// ─── Чистые (без I/O) ───────────────────────────────────────────────────────
+
+test "trust: system_roots — digest фиксируется при построении (startup), identity = sha256:<hex>" {
+    ro b = match TrustBundle.system() {
+        Ok(b)  => b
+        Err(e) => panic("system bundle failed: ${e.to_str()}")
+    }
+    ro fp = b.fingerprint()
+    assert(fp.len() == 32)
+    ro id = b.identity()
+    assert(id.starts_with("sha256:"))
+    assert(id.byte_len() == "sha256:".byte_len() + 64)   // 32 байта = 64 hex
+    assert(b.source_name().byte_len() > 0)
+    // Повторное построение на той же машине (в рамках прогона) даёт ТО ЖЕ
+    // имя источника и тот же digest — snapshot детерминирован.
+    ro b2 = match TrustBundle.system() {
+        Ok(b)  => b
+        Err(e) => panic("system bundle failed: ${e.to_str()}")
+    }
+    assert(b2.identity() == id)
+    assert(b2.source_name() == b.source_name())
+}
+
+test "trust: custom_roots — digest материала; пустой материал — отказ при построении" {
+    match TrustBundle.custom([]u8.new()) {
+        Ok(_)  => panic("empty custom_roots material must be rejected")
+        Err(_) => { }
+    }
+    ro b = match TrustBundle.custom(fixture_cert()) {
+        Ok(b)  => b
+        Err(e) => panic("custom bundle failed: ${e.to_str()}")
+    }
+    // Тот же материал → та же identity; система → другая (смена набора корней
+    // = НОВАЯ binding identity, п.3).
+    ro b2 = match TrustBundle.custom(fixture_cert()) {
+        Ok(b)  => b
+        Err(e) => panic("custom bundle failed: ${e.to_str()}")
+    }
+    assert(b.identity() == b2.identity())
+    match TrustBundle.system() {
+        Ok(sys) => { assert(sys.identity() != b.identity()) }
+        Err(_)  => { }   // без машинных корней сравнение не имеет смысла
+    }
+    // Режим верификации, соответствующий bundle: custom → CustomRoots с ТЕМИ
+    // ЖЕ байтами (trust_ref + материал не расходятся).
+    match b.to_verification() {
+        CustomRoots(pem) => { assert(pem.len() == fixture_cert().len()) }
+        _ => panic("custom bundle must map to CustomRoots")
+    }
+    match (match TrustBundle.system() { Ok(s) => s, Err(_) => panic("system") }).to_verification() {
+        SystemRoots => { }
+        _ => panic("system bundle must map to SystemRoots")
+    }
+}
+
+// ─── Интеграция: handshake через TrustBundle (custom_roots) ─────────────────
+
+test "trust: handshake с CustomRoots через TrustBundle — соединение проходит" {
+    with Net = real_net() {
+        ro ch_port = Channel[u16].new(1)
+        supervised {
+            spawn {
+                consume lst = TcpListener.bind(SocketAddr.loopback(0))!!
+                ch_port.tx.send(lst.local_port())
+                ro accepted = lst.accept()
+                lst.close()
+                mut conn = accepted!!
+                ro scfg = ServerConfig.new(fixture_cert(), fixture_key())
+                consume tls = must_tls(TlsStream.accept(conn, scfg))
+                tls.close()
+            }
+            spawn {
+                ro port = match ch_port.rx.recv() { Some(p) => p, None => 0 as u16 }
+                assert(port > 0)
+                consume conn = TcpStream.connect(SocketAddr.loopback(port as int))!!
+                // Startup: bundle построен ДО сокета; режим берётся из него.
+                ro bundle = match TrustBundle.custom(fixture_cert()) {
+                    Ok(b)  => b
+                    Err(e) => panic("custom bundle failed: ${e.to_str()}")
+                }
+                ro ccfg = ClientConfig.new("localhost")
+                    .verification(bundle.to_verification())
+                consume tls = must_tls(TlsStream.connect(conn, ccfg))
+                tls.close()
+            }
+        }
+    }
+}
+
+// ─── Смена набора корней = НОВАЯ binding identity (п.3, поведенчески) ────────
+
+test "trust: ДВА разных набора корней — разные identity (custom A vs custom B)" {
+    // A и B — разные материалы (self-signed фикстура vs живой CA от
+    // expired-цепочки); identity обязана различаться.
+    ro a = match TrustBundle.custom(fixture_cert()) {
+        Ok(b)  => b
+        Err(e) => panic("bundle A failed: ${e.to_str()}")
+    }
+    ro b = match TrustBundle.custom(expired_ca_cert()) {
+        Ok(b)  => b
+        Err(e) => panic("bundle B failed: ${e.to_str()}")
+    }
+    assert(a.identity() != b.identity())
+}
+
+test "trust: @trust_bundle — handshake идёт ТОЛЬКО с тем же набором корней" {
+    with Net = real_net() {
+        ro ch_port = Channel[u16].new(1)
+        supervised(timeout: 15000.to_millis()) {
+            spawn {
+                consume lst = TcpListener.bind(SocketAddr.loopback(0))!!
+                ch_port.tx.send(lst.local_port())
+                ro accepted = lst.accept()
+                lst.close()
+                mut conn = accepted!!
+                ro scfg = ServerConfig.new(fixture_cert(), fixture_key())
+                match TlsStream.accept(conn, scfg) {
+                    Ok(consume tls) => { tls.close() }
+                    Err(_) => { }
+                }
+            }
+            spawn {
+                ro port = match ch_port.rx.recv() { Some(p) => p, None => 0 as u16 }
+                assert(port > 0)
+                // Позитив: bundle A (фикстура) привязан, корни те же — ок.
+                ro bundle_a = match TrustBundle.custom(fixture_cert()) {
+                    Ok(b)  => b
+                    Err(e) => panic("bundle A failed: ${e.to_str()}")
+                }
+                consume conn = TcpStream.connect(SocketAddr.loopback(port as int))!!
+                mut ccfg = ClientConfig.new("localhost")
+                ccfg.trust_bundle(bundle_a)
+                match ccfg.trust_digest.len() == 32 {
+                    true => { }
+                    false => panic("trust_bundle must bind a 32-byte digest")
+                }
+                consume tls = must_tls(TlsStream.connect(conn, ccfg))
+                tls.close()
+            }
+        }
+    }
+}
+
+test "trust-NEG: корни смены после startup — connect отказывает (binding identity mismatch)" {
+    with Net = real_net() {
+        ro ch_port = Channel[u16].new(1)
+        supervised(timeout: 15000.to_millis()) {
+            spawn {
+                consume lst = TcpListener.bind(SocketAddr.loopback(0))!!
+                ch_port.tx.send(lst.local_port())
+                ro accepted = lst.accept()
+                lst.close()
+                mut conn = accepted!!
+                match TlsStream.accept(conn, ServerConfig.new(fixture_cert(), fixture_key())) {
+                    Ok(consume tls) => { tls.close() }
+                    Err(_) => { }
+                }
+            }
+            spawn {
+                ro port = match ch_port.rx.recv() { Some(p) => p, None => 0 as u16 }
+                assert(port > 0)
+                consume conn = TcpStream.connect(SocketAddr.loopback(port as int))!!
+                // Привязка при startup: bundle A (материал fixture) → digest A.
+                mut ccfg = ClientConfig.new("localhost")
+                ro bundle_a = match TrustBundle.custom(fixture_cert()) {
+                    Ok(b)  => b
+                    Err(e) => panic("bundle A failed: ${e.to_str()}")
+                }
+                ccfg.trust_bundle(bundle_a)
+                // «Корни сменились после startup»: digest набора B (expired-CA)
+                // при том же материале A. Через публичный API digest и режим
+                // держатся синхронно, поэтому расхождение имитируется прямой
+                // записью поля (оно и есть инвариант: connect сверяет, а не
+                // доверяет привязке).
+                ro bundle_b = match TrustBundle.custom(expired_ca_cert()) {
+                    Ok(b)  => b
+                    Err(e) => panic("bundle B failed: ${e.to_str()}")
+                }
+                ccfg.trust_digest = bundle_b.fingerprint()
+                match TlsStream.connect(conn, ccfg) {
+                    Ok(consume tls) => {
+                        tls.close()
+                        panic("changed roots must not complete the handshake")
+                    }
+                    Err(e) => {
+                        match e {
+                            Internal(m) => { assert(m.contains("binding identity mismatch")) }
+                            _ => panic("expected Internal(binding identity), got ${e}")
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

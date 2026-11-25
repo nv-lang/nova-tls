@@ -1,0 +1,105 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// nova-tls: trust.nv — модель доверия сервиса (0.33 «сервис», пп.2–3
+// постановки production-rework).
+//
+// п.2: tls.trust — либо system_roots (trust_ref = null), либо custom_roots
+// (непустой trust_ref + digest материала). Промежуточных состояний нет:
+// пустой custom-материал — явный отказ при КОНСТРУИРОВАНИИ, а не при
+// handshake.
+//
+// п.3: версия/fingerprint корневого хранилища фиксируется В BUNDLE в момент
+// его построения (startup): digest считается ОДИН раз, дальше bundle его
+// только хранит. Смена набора корней = НОВАЯ binding identity (другой
+// digest), а не тихое обновление существующей. Дigest — SHA-256 ровно того
+// материала, который загрузит handshake: для system_roots — per-cert DER
+// машинного набора из ТОГО ЖЕ загрузчика (native/tls_c_shim.c
+// _tls_load_system_roots), для custom_roots — SHA-256 PEM-байтов.
+
+module tls
+
+/// Снимок набора доверенных корней, сделанный один раз (startup).
+/// `identity()` — binding identity: два bundle с разным набором корней имеют
+/// разные identity, с одинаковым — совпадающие.
+export type TrustBundle {
+    priv custom_pem []u8   // пусто = system_roots (trust_ref = null)
+    priv digest    []u8    // 32 байта SHA-256, зафиксирован при построении
+    priv source    str     // имя источника (для startup-лога)
+}
+
+/// system_roots: trust_ref = null; digest машинного корневого набора,
+/// каким его увидит handshake (OS store → system bundle → embedded list).
+export fn TrustBundle.system() -> Result[TrustBundle, TlsError] {
+    mut digest []u8 = []u8.new()
+    digest.resize(32, 0 as u8)
+    mut src int = 0
+    ro rc = unsafe { tls_system_roots_fingerprint(digest.ptr(), &src) }
+    if rc != 0 {
+        return Err(TlsError.from_shim(rc, "system roots fingerprint"))
+    }
+    ro name = match src {
+        1 => "os store"
+        2 => "system bundle"
+        _ => "embedded list"
+    }
+    Ok(TrustBundle { custom_pem: []u8.new(), digest, source: name })
+}
+
+/// custom_roots: непустой trust_ref + digest материала. Пустой материал —
+/// отказ при построении (промежуточного «доверять нечему» состояния нет).
+export fn TrustBundle.custom(roots_pem []u8) -> Result[TrustBundle, TlsError] {
+    if roots_pem.len() == 0 {
+        return Err(TlsError.Internal("custom_roots requires nonempty trust material"))
+    }
+    mut digest []u8 = []u8.new()
+    digest.resize(32, 0 as u8)
+    ro rc = unsafe { tls_sha256(roots_pem.ptr(), roots_pem.len(), digest.ptr()) }
+    if rc != 0 {
+        return Err(TlsError.from_shim(rc, "custom roots digest"))
+    }
+    Ok(TrustBundle { custom_pem: roots_pem, digest, source: "custom pem" })
+}
+
+/// Binding identity: 32-байтный digest, зафиксированный при построении.
+/// Смена набора корней = другая identity.
+export fn TrustBundle @fingerprint() -> []u8 => @digest
+
+/// Digest в форме `sha256:<hex>` — для startup-лога и сравнения identity.
+export fn TrustBundle @identity() -> str {
+    mut s = "sha256:"
+    for i in 0..@digest.len() {
+        ro b = (@digest[i] as int)
+        s = "${s}${digit(b / 16)}${digit(b % 16)}"
+    }
+    s
+}
+
+fn digit(v int) -> str => match v {
+    0 => "0"
+    1 => "1"
+    2 => "2"
+    3 => "3"
+    4 => "4"
+    5 => "5"
+    6 => "6"
+    7 => "7"
+    8 => "8"
+    9 => "9"
+    10 => "a"
+    11 => "b"
+    12 => "c"
+    13 => "d"
+    14 => "e"
+    _ => "f"
+}
+
+/// Имя источника корней («os store», «custom pem», …) — startup-лог.
+export fn TrustBundle @source_name() -> str => @source
+
+/// Режим верификации, соответствующий этому bundle. Привязка к handshake —
+/// через `ClientConfig @trust_bundle(bundle)`: она ставит и режим, и digest,
+/// который connect сверяет с текущими корнями перед рукопожатием (смена
+/// корней после startup = отказ, не тихое обновление).
+export fn TrustBundle @to_verification() -> VerificationMode {
+    if @custom_pem.len() == 0 { VerificationMode.SystemRoots }
+    else { VerificationMode.CustomRoots(@custom_pem) }
+}

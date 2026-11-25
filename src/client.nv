@@ -11,6 +11,15 @@ module tls
 
 import std.net.{Net, TcpStream}
 
+/// Побайтовое сравнение digest'ов (32 байта).
+fn digest_eq(a []u8, b []u8) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        if a[i] != b[i] { return false }
+    }
+    true
+}
+
 // Собрать эфемерный shim-конфиг из ClientConfig. На ошибке билдер освобождён.
 fn build_client_cfg(config ClientConfig) -> Result[CTlsCfgHandle, TlsError] {
     ro c = tls_client_cfg_new()
@@ -37,7 +46,6 @@ fn build_client_cfg(config ClientConfig) -> Result[CTlsCfgHandle, TlsError] {
             }
             unsafe { tls_cfg_verify_pinned(c, flat.ptr(), hashes.len()) }
         }
-        InsecureSkipVerify => tls_cfg_verify_insecure(c)
     }
     if vrc != 0 {
         tls_cfg_free(c)
@@ -85,6 +93,50 @@ export fn TlsStream.connect(consume stream TcpStream, config ClientConfig) Net -
         if config.server_name.byte_len() == 0 {
             return Err(TlsError.InvalidServerName("server_name must not be empty (SNI is mandatory)"))
         }
+        // client_identity_ref: null либо полная mTLS-identity — серт без ключа
+        // (и наоборот) это не identity, а ошибка конфигурации ДО ПЕРВОГО
+        // TLS-БАЙТА (сокет уже подключён вызывающим; полный отказ до I/O
+        // даёт dial_tls — проверка продублирована и там).
+        // (0.33 «сервис», п.2 постановки).
+        if (config.client_cert_pem.len() == 0) != (config.client_key_pem.len() == 0) {
+            return Err(TlsError.Internal(
+                "client identity requires BOTH cert and key (mTLS), or neither"))
+        }
+        // Binding identity (п.3 постановки): если конфиг привязан к
+        // TrustBundle, материал верификации обязан совпасть с digest'ом,
+        // зафиксированным при построении bundle (startup). Расхождение =
+        // смена набора корней между startup и соединением = отказ, не
+        // тихое обновление доверия.
+        if config.trust_digest.len() > 0 {
+            match config.verification {
+                SystemRoots => {
+                    mut cur []u8 = []u8.new()
+                    cur.resize(32, 0 as u8)
+                    mut src int = 0
+                    ro rc = unsafe { tls_system_roots_fingerprint(cur.ptr(), &src) }
+                    if rc != 0 {
+                        return Err(TlsError.from_shim(rc, "binding identity check"))
+                    }
+                    if !digest_eq(cur, config.trust_digest) {
+                        return Err(TlsError.Internal(
+                            "root set changed since startup: binding identity mismatch"))
+                    }
+                }
+                CustomRoots(pem) => {
+                    mut cur []u8 = []u8.new()
+                    cur.resize(32, 0 as u8)
+                    ro rc = unsafe { tls_sha256(pem.ptr(), pem.len(), cur.ptr()) }
+                    if rc != 0 {
+                        return Err(TlsError.from_shim(rc, "binding identity check"))
+                    }
+                    if !digest_eq(cur, config.trust_digest) {
+                        return Err(TlsError.Internal(
+                            "bound trust digest does not correspond to the verification mode (mode changed after @trust_bundle? re-bind): binding identity mismatch"))
+                    }
+                }
+                Pinned(_) => { }   // digest на пины не привязывается
+            }
+        }
         ro c = match build_client_cfg(config) {
             Err(e) => { return Err(e) }        // cleanup закрывает stream
             Ok(cc) => cc
@@ -103,11 +155,10 @@ export fn TlsStream.connect(consume stream TcpStream, config ClientConfig) Net -
         mut scratch []u8 = []u8.new()
         // stream уходит в pump view-borrow'ом (mut-параметр не потребляет);
         // TlsStream строится ТОЛЬКО после успешного handshake (D131/D133).
-        match pump_handshake(stream, session, scratch) {
-            Ok(_)  => { return Ok(TlsStream.new(stream, session, scratch)) }  // дизарм: stream → new
-            Err(e) => {
-                tls_free(session)
-                return Err(e)                  // cleanup закрывает stream
+        consume owned_session = NativeTlsSession.new(session) {
+            match pump_handshake(stream, session, scratch) {
+                Ok(_) => { return Ok(TlsStream.new(stream, owned_session.release(), scratch)) }
+                Err(e) => { return Err(e) }
             }
         }
     }

@@ -59,12 +59,15 @@ extern "C" fn tls_cfg_verify_system(c CTlsCfgHandle) -> int
 // What SystemRoots loads (roots.nv): count or TLS_ERR_*; source 1 OS / 2 bundle /
 // 3 embedded; detail = the source's name. skip: 1 = skip OS store, 2 = skip bundle.
 extern "C" fn tls_system_roots_probe(skip int, out_source *mut int, detail *mut u8, cap int, out_len *mut int) -> int
+// TrustBundle (0.33 «сервис» пп.2–3): startup-fingerprint корней (per-cert DER,
+// chain order) и digest произвольного custom-материала.
+extern "C" fn tls_system_roots_fingerprint(out32 *u8, out_source *mut int) -> int
+extern "C" fn tls_sha256(data *u8, len int, out32 *u8) -> int
 // VerificationMode.CustomRoots — CA-bundle из PEM-байтов.
 extern "C" fn tls_cfg_verify_pem(c CTlsCfgHandle, pem *u8, len int) -> int
 // VerificationMode.Pinned — count SPKI-SHA-256 хешей по 32 байта подряд.
 extern "C" fn tls_cfg_verify_pinned(c CTlsCfgHandle, hashes *u8, count int) -> int
-// VerificationMode.InsecureSkipVerify — ТОЛЬКО тесты (D-блок B плана 116).
-extern "C" fn tls_cfg_verify_insecure(c CTlsCfgHandle) -> int
+// insecure-режим не существует ни в Nova-поверхности, ни в шиме (0.33 «сервис»).
 // Добавить ALPN-протокол (повторяемо; порядок = приоритет).
 extern "C" fn tls_cfg_alpn_add(c CTlsCfgHandle, proto *u8, len int) -> int
 // Cert chain + private key (PEM): сервер (обязательно) и клиент (mTLS).

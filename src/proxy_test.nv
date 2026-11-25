@@ -1,0 +1,192 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// nova-tls: proxy_test.nv — proxy.mode none/http/https (0.33 «сервис», п.5):
+// None — напрямую; Http — настоящий CONNECT-туннель; Https — честный отказ;
+// отказ прокси — конкретная причина, не generic handshake failure.
+//
+// Схема in-process: один loopback-листенер играет и прокси, и (после 200)
+// TLS-цель; клиент dial'ит «localhost:PORT» ЧЕРЕЗ endpoint «127.0.0.1:PORT».
+
+module tls
+
+import std.net.{Net, TcpListener, TcpStream, SocketAddr, real_net}
+
+// Прочитать HTTP-запрос/ответ до конца заголовков (для стороны «прокси»).
+fn read_head(conn TcpStream) Net -> []u8 {
+    mut head []u8 = []u8.new()
+    mut buf []u8 = []u8.new()
+    buf.resize(1024, 0 as u8)
+    while !(head.to_str() ?? "").contains("\r\n\r\n") && head.len() < 16384 {
+        ro n = match Net.read(conn, buf) {
+            Ok(n)  => n
+            Err(_) => { return head }
+        }
+        if n == 0 { return head }
+        ro base = head.len()
+        head.resize(base + n, 0 as u8)
+        for i in 0..n {
+            head[base + i] = buf[i]
+        }
+    }
+    head
+}
+
+test "proxy: конфиг по умолчанию — None (endpoint/secret конструктивно нет)" {
+    mut cfg = ClientConfig.new("localhost")
+    match cfg.proxy {
+        None     => { }
+        Http(_)  => panic("default proxy must be None")
+        Https(_) => panic("default proxy must be None")
+    }
+    cfg.proxy(ProxyMode.Http("127.0.0.1:8080"))
+    match cfg.proxy {
+        Http(ep) => { assert(ep == "127.0.0.1:8080") }
+        _        => panic("setter must replace the mode")
+    }
+}
+
+test "proxy Https: TLS-в-TLS не поддерживается транспортом — явный отказ ДО I/O" {
+    // Без Net/harness: отказ должен случиться до любого сокет-трафика.
+    ro ccfg = ClientConfig.new("localhost")
+        .verification(VerificationMode.CustomRoots(fixture_cert()))
+        .proxy(ProxyMode.Https("127.0.0.1:8443"))
+    match dial_tls("localhost", 443, ccfg) {
+        Ok(consume s) => {
+            s.close()
+            panic("https proxy mode must refuse, not dial")
+        }
+        Err(e) => {
+            match e {
+                Internal(m) => { assert(m.contains("TLS-in-TLS")) }
+                _ => panic("expected Internal(refusal), got ${e}")
+            }
+        }
+    }
+}
+
+test "proxy None: dial напрямую — handshake проходит без прокси" {
+    with Net = real_net() {
+        ro ch_port = Channel[u16].new(1)
+        ro ch_done = Channel[bool].new(1)
+        // timeout: серверная сторона ждёт клиента; зависание одного файбра
+        // не подвешивает весь тест.
+        supervised(timeout: 15000.to_millis()) {
+            spawn {
+                consume lst = TcpListener.bind(SocketAddr.loopback(0))!!
+                ch_port.tx.send(lst.local_port())
+                ro accepted = lst.accept()
+                lst.close()
+                mut conn = accepted!!
+                ro scfg = ServerConfig.new(fixture_cert(), fixture_key())
+                match TlsStream.accept(conn, scfg) {
+                    Ok(consume tls) => {
+                        tls.close()
+                        ch_done.tx.send(true)
+                    }
+                    Err(_) => { ch_done.tx.send(false) }
+                }
+            }
+            spawn {
+                ro port = match ch_port.rx.recv() { Some(p) => p, None => 0 as u16 }
+                assert(port > 0)
+                ro ccfg = ClientConfig.new("localhost")
+                    .verification(VerificationMode.CustomRoots(fixture_cert()))
+                consume tls = must_tls(dial_tls("127.0.0.1", port as int, ccfg))
+                tls.close()
+            }
+        }
+        ro done = match ch_done.rx.recv() { Some(v) => v, None => false }
+        assert(done)
+    }
+}
+
+test "proxy Http-NEG: прокси отвечает 403 — конкретный отказ с причиной" {
+    with Net = real_net() {
+        ro ch_port = Channel[u16].new(1)
+        ro ch_done = Channel[bool].new(1)
+        supervised(timeout: 15000.to_millis()) {
+            spawn {
+                consume lst = TcpListener.bind(SocketAddr.loopback(0))!!
+                ch_port.tx.send(lst.local_port())
+                ro accepted = lst.accept()
+                lst.close()
+                mut conn = accepted!!
+                ro _req = read_head(conn)
+                match conn.write_all("HTTP/1.1 403 Forbidden\r\n\r\n".bytes()) {
+                    Ok(_)  => { }
+                    Err(_) => { return }
+                }
+                conn.close()
+                ch_done.tx.send(true)
+            }
+            spawn {
+                ro port = match ch_port.rx.recv() { Some(p) => p, None => 0 as u16 }
+                assert(port > 0)
+                ro ccfg = ClientConfig.new("localhost")
+                    .verification(VerificationMode.CustomRoots(fixture_cert()))
+                    .proxy(ProxyMode.Http("127.0.0.1:${port as int}"))
+                match dial_tls("localhost", port as int, ccfg) {
+                    Ok(consume s) => {
+                        s.close()
+                        panic("proxy 403 must not complete dial")
+                    }
+                    Err(e) => {
+                        match e {
+                            HandshakeFailure(msg) => { assert(msg.contains("403")) }
+                            _ => panic("expected HandshakeFailure(refused), got ${e}")
+                        }
+                    }
+                }
+            }
+        }
+        ro done = match ch_done.rx.recv() { Some(v) => v, None => false }
+        assert(done)
+    }
+}
+
+test "proxy Http: CONNECT-туннель + TLS-рукопожатие сквозь него" {
+    with Net = real_net() {
+        ro ch_port = Channel[u16].new(1)
+        ro ch_connect = Channel[bool].new(1)   // wire-доказательство: был ли CONNECT
+        supervised(timeout: 15000.to_millis()) {
+            spawn {
+                consume lst = TcpListener.bind(SocketAddr.loopback(0))!!
+                ch_port.tx.send(lst.local_port())
+                ro accepted = lst.accept()
+                lst.close()
+                mut conn = accepted!!
+                // Сторона прокси: принять CONNECT, ответить 200, стать TLS-целью.
+                // САМ факт CONNECT здесь не ассертим: доказательство уходит
+                // через канал и ассертится в КЛИЕНТСКОМ файбре (M2).
+                ro req = read_head(conn)
+                ch_connect.tx.send((req.to_str() ?? "").starts_with("CONNECT localhost:"))
+                match conn.write_all("HTTP/1.1 200 Connection established\r\n\r\n".bytes()) {
+                    Ok(_)  => { }
+                    Err(_) => { return }
+                }
+                ro scfg = ServerConfig.new(fixture_cert(), fixture_key())
+                match TlsStream.accept(conn, scfg) {
+                    Ok(consume tls) => { tls.close() }
+                    Err(_) => { }
+                }
+            }
+            spawn {
+                ro port = match ch_port.rx.recv() { Some(p) => p, None => 0 as u16 }
+                assert(port > 0)
+                // Явный маршрут — ТОЛЬКО config.proxy (dial_tls читает его сам, M1).
+                mut ccfg = ClientConfig.new("localhost")
+                    .verification(VerificationMode.CustomRoots(fixture_cert()))
+                ccfg.proxy(ProxyMode.Http("127.0.0.1:${port as int}"))
+                consume tls = must_tls(dial_tls("localhost", port as int, ccfg))
+                tls.close()
+                // Доказательство снаружи серверного файбра: первый полёт БЫЛ
+                // «CONNECT …», иначе тест красный даже при зелёном handshake
+                // (прямой ClientHello «прокси» принял бы и ответил 200).
+                ro was_connect = match ch_connect.rx.recv() {
+                    Some(v) => v
+                    None    => false
+                }
+                assert(was_connect)
+            }
+        }
+    }
+}

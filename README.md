@@ -3,9 +3,24 @@
 # nova-tls
 
 TLS client/server for [Nova](https://nv-lang.org) — client + server handshake,
-certificate-verification modes (system roots / custom CA / SPKI pinning /
-insecure-skip-verify for tests), mutual TLS (mTLS), and `io.Read`/`io.Write`
-conformance on top of `std.net.TcpStream`.
+certificate-verification modes (system roots / custom CA / SPKI pinning —
+chain and hostname verification is ALWAYS on; no insecure mode exists),
+mutual TLS (mTLS), explicit proxy routing (`none` / `http` CONNECT tunnel /
+`https` — refused rather than falling back to plaintext; NO ambient proxy or
+credentials are ever read from the environment), startup trust binding
+(`TrustBundle`: the root set is fingerprinted once, `sha256:<hex>` identity;
+a changed root set is a NEW identity — `ClientConfig @trust_bundle` makes the
+handshake refuse on mismatch instead of silently re-trusting), and
+`io.Read`/`io.Write` conformance on top of `std.net.TcpStream`.
+
+Dial through an explicit route with `dial_tls(host, port, config)` — it reads
+the route from `config.proxy` (`ProxyMode.None` by default). `TlsStream.connect`
+accepts an already connected `TcpStream` and does no routing of its own.
+Closing: `close()` is graceful (close_notify → TCP close); scope cleanup is
+always `@abort()` — a non-parking teardown WITHOUT a TLS alert (never parks in
+I/O); call `close()` explicitly when the peer should see a clean TLS EOF.
+The read side reports the peer's close_notify as a clean TLS EOF (empty read,
+no error).
 
 Backend: [mbedTLS](https://www.trustedfirmware.org/projects/mbed-tls/) via a
 thin C shim (`native/tls_c_shim.c`) — pure C, no Rust/cargo required to build

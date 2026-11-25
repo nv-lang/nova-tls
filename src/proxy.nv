@@ -1,0 +1,155 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// nova-tls: proxy.nv — явный маршрут соединения (0.33 «сервис», п.5):
+// proxy.mode none/http/https.
+//
+// Инварианты постановки:
+//   - `ProxyMode.None` — endpoint и secret_ref КОНСТРУКТИВНО отсутствуют
+//     (enum без payload'а); никакого «подразумеваемого» прокси.
+//   - Ambient proxy/auth НЕ существуют: окружение не читается, маршрут —
+//     только `config.proxy` (ЕДИНСТВЕННЫЙ источник истины: `dial_tls`
+//     читает его из конфига, отдельного параметра-маршрута нет).
+//   - `Http(endpoint)` — настоящий plaintext CONNECT-туннель: TCP до
+//     endpoint, запрос `CONNECT host:port`, ответ разбирается СТРОГО
+//     (статусная строка, код ровно 200), заголовок читается ПОБАЙТНО —
+//     байты после конца заголовков не теряются; TLS-рукопожатие с целью —
+//     ПО ТУННЕЛЮ. Чтение ответа без дедлайна: молчащий прокси вешает вызов —
+//     оборачивайте `dial_tls` в `supervised(timeout: …)` (как в тестах).
+//   - `Https(endpoint)` — честный маркер: TLS-в-TLS (сначала TLS к прокси,
+//     потом CONNECT, потом TLS к цели) требует, чтобы TlsStream оборачивал
+//     произвольный stream, а не только TcpStream; в этой версии — явный
+//     отказ при dial, не тихий спуск в plaintext.
+//
+// `TlsStream.connect` маршрут НЕ применяет (проксирует только `dial_tls`) —
+// это осознанный контракт: connect принимает уже подключённый TcpStream,
+// ему нечего маршрутизировать.
+
+module tls
+
+import std.net.{Net, TcpStream}
+
+/// Набрать TCP-соединение до цели по явному маршруту `config.proxy` и
+/// провести TLS-рукопожатие. Для `None` — напрямую; для `Http(endpoint)` —
+/// через CONNECT-туннель; `Https(endpoint)` — явный отказ (см. докстроку
+/// модуля). Полнота клиентской identity проверяется ДО набора TCP.
+export fn dial_tls(target_host str, target_port int, config ClientConfig) Net -> Result[TlsStream, TlsError] {
+    // identity-полнота: отказ ДО любого I/O (симметрично Https-ветке).
+    if (config.client_cert_pem.len() == 0) != (config.client_key_pem.len() == 0) {
+        return Err(TlsError.Internal(
+            "client identity requires BOTH cert and key (mTLS), or neither"))
+    }
+    // Цель должна быть корректным host-токеном (без пробелов/управляющих).
+    if !is_host_token(target_host) {
+        return Err(TlsError.InvalidServerName("invalid target host: ${target_host}"))
+    }
+    match config.proxy {
+        None => {
+            consume stream = match TcpStream.connect("${target_host}:${target_port}") {
+                Ok(consume s) => s
+                Err(e) => { return Err(TlsError.Net(e)) }
+            }
+            TlsStream.connect(stream, config)
+        }
+        Http(endpoint) => {
+            if !is_host_token(endpoint) {
+                return Err(TlsError.InvalidServerName("invalid proxy endpoint: ${endpoint}"))
+            }
+            consume tunnel = match http_connect_tunnel(endpoint, target_host, target_port) {
+                Ok(consume s) => s
+                Err(e) => { return Err(e) }
+            }
+            TlsStream.connect(tunnel, config)
+        }
+        Https(_) => {
+            Err(TlsError.Internal(
+                "proxy.mode https: TLS-to-proxy tunnel (TLS-in-TLS) is not provided by this transport; refusing instead of a plaintext fallback"))
+        }
+    }
+}
+
+/// Токен host/endpoint: непустой, без пробелов и управляющих байтов.
+fn is_host_token(s str) -> bool {
+    if s.byte_len() == 0 { return false }
+    for i in 0..s.byte_len() {
+        ro b = s.bytes()[i]
+        if b <= 32 || b >= 127 { return false }
+    }
+    true
+}
+
+/// Plaintext HTTP CONNECT-туннель: TCP до `endpoint`, `CONNECT host:port`
+/// (IPv6-литерал — в скобках), статусная строка разбирается СТРОГО
+/// (код ровно 200 — пробел/конец строки после цифр). Байты ПОСЛЕ конца
+/// заголовков не «остаются в потоке»: TLS-поток их уже не примет, поэтому
+/// любые данные за «\r\n\r\n» в том же чанке — явный `PeerMisbehaved`,
+/// а не молчаливая потеря.
+fn http_connect_tunnel(endpoint str, host str, port int) Net -> Result[TcpStream, TlsError] {
+    consume stream = match TcpStream.connect(endpoint) {
+        Ok(consume s) => s
+        Err(e) => { return Err(TlsError.Net(e)) }
+    }
+    // Инвариант «нет ambient auth»: proxy-credentials не добавляются НИКОГДА.
+    // IPv6-литерал цели в CONNECT/Host обязан быть в скобках.
+    ro connect_host = if host.contains(":") { "[${host}]" } else { host }
+    ro req = "CONNECT ${connect_host}:${port} HTTP/1.1\r\nHost: ${connect_host}:${port}\r\n\r\n"
+    match stream.write_all(req.bytes()) {
+        Ok(_)  => {}
+        Err(e) => { return Err(TlsError.Net(e)) }
+    }
+    mut head []u8 = []u8.new()
+    mut buf []u8 = []u8.new()
+    buf.resize(1024, 0 as u8)
+    mut header_done = false
+    while !header_done {
+        if head.len() > 16384 {
+            return Err(TlsError.PeerMisbehaved("proxy CONNECT response headers exceed 16 KiB"))
+        }
+        ro n = match Net.read(stream, buf) {
+            Ok(n)  => n
+            Err(e) => { return Err(TlsError.Net(e)) }
+        }
+        if n == 0 {
+            return Err(TlsError.PeerMisbehaved("proxy closed connection during CONNECT"))
+        }
+        for i in 0..n {
+            if header_done {
+                // Байты после конца заголовков до рукопожатия — протокольное
+                // нарушение прокси (ранние данные до CONNECT-ответа); молча
+                // потерять их нельзя, TLS-поток их уже не примет.
+                return Err(TlsError.PeerMisbehaved(
+                    "proxy sent data after CONNECT response headers"))
+            }
+            ro base = head.len()
+            head.resize(base + 1, 0 as u8)
+            head[base] = buf[i]
+            header_done = ends_with_crlf_crlf(head)
+        }
+    }
+    // Строгий разбор статусной строки: «HTTP/x.x 200 …» — код ровно 200.
+    ro text = head.to_str() ?? ""
+    ro line = match text.find("\r\n") {
+        Some(i) => text[0..i]
+        None    => text
+    }
+    if !line.starts_with("HTTP/") {
+        return Err(TlsError.HandshakeFailure("proxy CONNECT: not an HTTP response: ${line}"))
+    }
+    ro code = match line.find(" ") {
+        Some(i) => line[i + 1..]
+        None    => ""
+    }
+    // «Ровно 200»: три цифры кода, после них — пробел или конец строки
+    // (иначе «HTTP/1.1 2000 …» прошёл бы как 200).
+    ro three = code.byte_len() >= 3 && code[0..3] == "200"
+    ro tail_ok = code.byte_len() == 3 || (code.byte_len() > 3 && code[3..4] == " ")
+    if !three || !tail_ok {
+        return Err(TlsError.HandshakeFailure("proxy CONNECT refused: ${line}"))
+    }
+    Ok(stream)
+}
+
+fn ends_with_crlf_crlf(head []u8) -> bool {
+    ro n = head.len()
+    if n < 4 { return false }
+    head[n - 4] == 13 as u8 && head[n - 3] == 10 as u8 &&
+        head[n - 2] == 13 as u8 && head[n - 1] == 10 as u8
+}

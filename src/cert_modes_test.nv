@@ -85,7 +85,7 @@ test "T4-Pinned-NEG: неверный пин — клиент отвергает
     }
 }
 
-test "T4-Pinned: пиннинг заменяет hostname-проверку — неверный SNI ОК при верном пине" {
+test "T4-Pinned: a matching pin must not bypass hostname verification" {
     with Net = real_net() {
         ro ch_port = Channel[u16].new(1)
         supervised {
@@ -96,19 +96,30 @@ test "T4-Pinned: пиннинг заменяет hostname-проверку — �
                 lst.close()
                 mut conn = accepted!!
                 ro scfg = ServerConfig.new(fixture_cert(), fixture_key())
-                consume tls = must_tls(TlsStream.accept(conn, scfg))
-                tls.close()
+                match TlsStream.accept(conn, scfg) {
+                    Ok(consume tls) => { tls.close() }
+                    Err(_) => { }
+                }
             }
             spawn {
                 ro port = match ch_port.rx.recv() { Some(p) => p, None => 0 as u16 }
                 assert(port > 0)
                 consume conn = TcpStream.connect(SocketAddr.loopback(port as int))!!
                 ro pins = Vec[[]u8].of(fixture_pin())
-                // wrong.example НЕ покрыт сертом, но при Pinned hostname не проверяется.
                 ro ccfg = ClientConfig.new("wrong.example")
                     .verification(VerificationMode.Pinned(pins))
-                consume tls = must_tls(TlsStream.connect(conn, ccfg))
-                tls.close()
+                match TlsStream.connect(conn, ccfg) {
+                    Ok(consume tls) => {
+                        tls.close()
+                        panic("matching pin bypassed hostname verification")
+                    }
+                    Err(e) => {
+                        match e {
+                            HostnameMismatch(_) => { }
+                            _ => panic("expected HostnameMismatch, got ${e}")
+                        }
+                    }
+                }
             }
         }
     }
@@ -147,6 +158,56 @@ test "T4-SystemRoots-NEG: self-signed серт не в root-роутах → Cer
                             HandshakeFailure(_)   => true
                             _ => false
                         })
+                    }
+                }
+            }
+        }
+    }
+}
+
+// ─── Expired-цепочка: отказ с ТОЧНОЙ причиной (AC гейта 0.33 «сервис») ────────
+
+// Цепочка истекла 2021-01-01 (фикстуры expired_*_cert.pem сгенерированы
+// openssl'ом с -not_before/-not_after); CA живой — отказ именно из-за срока.
+fn expired_leaf_cert() -> []u8 => embed("testdata/expired_leaf_cert.pem")
+fn expired_leaf_key() -> []u8 => embed("testdata/expired_leaf_key.pem")
+fn expired_ca_cert() -> []u8 => embed("testdata/expired_ca_cert.pem")
+
+test "T4-Expired-NEG: истёкший серт доверенного CA → CertificateExpired (точная причина)" {
+    with Net = real_net() {
+        ro ch_port = Channel[u16].new(1)
+        supervised {
+            spawn {
+                consume lst = TcpListener.bind(SocketAddr.loopback(0))!!
+                ch_port.tx.send(lst.local_port())
+                ro accepted = lst.accept()
+                lst.close()
+                mut conn = accepted!!
+                ro scfg = ServerConfig.new(expired_leaf_cert(), expired_leaf_key())
+                match TlsStream.accept(conn, scfg) {
+                    Ok(consume s)  => { s.close(); assert(false) }
+                    Err(_) => {}
+                }
+            }
+            spawn {
+                ro port = match ch_port.rx.recv() { Some(p) => p, None => 0 as u16 }
+                assert(port > 0)
+                consume conn = TcpStream.connect(SocketAddr.loopback(port as int))!!
+                // Корни клиенту известны (custom_roots) — единственный дефект
+                // цепочки: истёкший срок листа. Причина должна быть ТОЧНОЙ:
+                // CertificateExpired, а не generic CertificateInvalid.
+                ro ccfg = ClientConfig.new("localhost")
+                    .verification(VerificationMode.CustomRoots(expired_ca_cert()))
+                match TlsStream.connect(conn, ccfg) {
+                    Ok(consume s) => {
+                        s.close()
+                        panic("expired chain completed the handshake")
+                    }
+                    Err(e) => {
+                        match e {
+                            CertificateExpired => { }
+                            _ => panic("expected CertificateExpired, got ${e}")
+                        }
                     }
                 }
             }

@@ -187,3 +187,69 @@ test "NEG-runtime: пустой SNI отвергается ДО сокет-тр�
         }
     }
 }
+
+// ─── Graceful close (0.33 «сервис», п.4): close_notify доходит до peer ────────
+
+test "graceful close: close() доставляет close_notify — peer видит чистый TLS-EOF, не truncation" {
+    with Net = real_net() {
+        ro ch_port = Channel[u16].new(1)
+        ro ch_done = Channel[bool].new(1)   // true = чистый EOF (close_notify)
+        supervised(timeout: 15000.to_millis()) {
+            spawn {
+                consume lst = TcpListener.bind(SocketAddr.loopback(0))!!
+                ch_port.tx.send(lst.local_port())
+                ro accepted = lst.accept()
+                lst.close()
+                mut conn = accepted!!
+                ro scfg = ServerConfig.new(fixture_cert(), fixture_key())
+                match TlsStream.accept(conn, scfg) {
+                    Ok(consume tls) => {
+                        ro ping = match tls.read_bytes(64) {
+                            Ok(b)  => b
+                            Err(_) => { tls.close(); ch_done.tx.send(false); return }
+                        }
+                        assert((ping.to_str() ?? "") == "ping")
+                        match tls.write_all("pong".bytes()) {
+                            Ok(_)  => { }
+                            Err(_) => { tls.close(); ch_done.tx.send(false); return }
+                        }
+                        // Грейсфул-закрытие клиента: read_bytes = ПУСТО без ошибки.
+                        match tls.read_bytes(64) {
+                            Ok(b)  => {
+                                tls.close()
+                                ch_done.tx.send(b.len() == 0)
+                            }
+                            Err(_) => {
+                                // truncation/ошибка — клиент закрылся НЕ graceful.
+                                tls.close()
+                                ch_done.tx.send(false)
+                            }
+                        }
+                    }
+                    Err(_) => { ch_done.tx.send(false) }
+                }
+            }
+            spawn {
+                ro port = match ch_port.rx.recv() { Some(p) => p, None => 0 as u16 }
+                assert(port > 0)
+                consume conn = TcpStream.connect(SocketAddr.loopback(port as int))!!
+                ro ccfg = ClientConfig.new("localhost")
+                    .verification(VerificationMode.CustomRoots(fixture_cert()))
+                consume tls = must_tls(TlsStream.connect(conn, ccfg))
+                match tls.write_all("ping".bytes()) {
+                    Ok(_)  => { }
+                    Err(e) => panic("write failed: ${e.to_str()}")
+                }
+                ro pong = match tls.read_bytes(64) {
+                    Ok(b)  => b
+                    Err(e) => panic("read failed: ${e.to_str()}")
+                }
+                assert((pong.to_str() ?? "") == "pong")
+                // Graceful: close_notify → flush → TCP close (п.4 постановки).
+                tls.close()
+            }
+        }
+        ro done = match ch_done.rx.recv() { Some(v) => v, None => false }
+        assert(done)
+    }
+}

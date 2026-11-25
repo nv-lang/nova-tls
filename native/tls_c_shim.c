@@ -105,7 +105,6 @@ enum {
     NOVA_TLS_VERIFY_SYSTEM = 0,
     NOVA_TLS_VERIFY_PEM = 1,
     NOVA_TLS_VERIFY_PINNED = 2,
-    NOVA_TLS_VERIFY_INSECURE = 3,
 };
 
 enum {
@@ -332,24 +331,16 @@ static void _tls_set_err_from_rc(NovaTlsSession *s, int kind, int rc) {
     _tls_set_err(s, kind, buf);
 }
 
-/* ── Pinned verifier (SPKI SHA-256; Ф.4.3 parity) ─────────────────────────
- * authmode=OPTIONAL for Pinned sessions (see tls_client_new) — NOT NONE:
- * with VERIFY_NONE mbedTLS's mbedtls_ssl_verify_certificate() skips chain
- * verification ENTIRELY (short-circuits before ever building the chain),
- * so a custom f_vrfy callback registered via mbedtls_ssl_conf_verify would
- * simply never run (found by 195 Ф.1 test failure: pinned_wrong_pin still
- * completed the handshake). OPTIONAL performs verification (invoking this
- * callback per cert) but does not itself reject the handshake based on the
- * resulting flags — independent of that, a NONZERO return from THIS
- * callback is always fatal regardless of authmode, so we force-fail on pin
- * mismatch and force-accept (return 0) on match, ignoring whatever
- * chain-trust flags mbedTLS computed on its own (a self-signed leaf is
- * expected and fine here — pinning replaces chain trust AND hostname
- * verification, D-блок B). */
+/* Explicit pin-as-trust-anchor policy: a matching leaf SPKI replaces ONLY
+ * CA trust. Hostname, validity and certificate profile remain mandatory.
+ * REQUIRED verification rejects all flags left after this callback; NONE
+ * would skip the callback entirely and OPTIONAL would ignore residual flags. */
 static int _tls_verify_pinned_cb(void *ctx, mbedtls_x509_crt *crt, int depth, uint32_t *flags) {
     NovaTlsSession *s = (NovaTlsSession *)ctx;
-    (void)flags;
-    if (depth != 0) { return 0; /* only the leaf is pinned; ignore intermediates */ }
+    if (depth != 0) {
+        *flags &= ~MBEDTLS_X509_BADCERT_NOT_TRUSTED;
+        return 0;
+    }
     size_t spki_len = 0;
     unsigned char *spki = nova_spki_der(crt->raw.p, crt->raw.len, &spki_len);
     if (!spki) { return 1; /* can't parse -> fail closed */ }
@@ -357,7 +348,10 @@ static int _tls_verify_pinned_cb(void *ctx, mbedtls_x509_crt *crt, int depth, ui
     mbedtls_sha256(spki, spki_len, digest, 0);
     free(spki);
     for (size_t i = 0; i < s->pin_count; i++) {
-        if (memcmp(digest, s->pins[i], 32) == 0) { return 0; }
+        if (memcmp(digest, s->pins[i], 32) == 0) {
+            *flags &= ~MBEDTLS_X509_BADCERT_NOT_TRUSTED;
+            return 0;
+        }
     }
     return 1; /* no pin matched -> fatal, regardless of authmode */
 }
@@ -479,13 +473,6 @@ nova_int tls_cfg_verify_pinned(intptr_t c, const uint8_t *hashes, nova_int count
     b->pins = pins;
     b->pin_count = (size_t)count;
     b->verify_mode = NOVA_TLS_VERIFY_PINNED;
-    return TLS_ERR_OK;
-}
-
-nova_int tls_cfg_verify_insecure(intptr_t c) {
-    NovaTlsCfgBuilder *b = (NovaTlsCfgBuilder *)(intptr_t)c;
-    if (!b) { return TLS_ERR_BADARG; }
-    b->verify_mode = NOVA_TLS_VERIFY_INSECURE;
     return TLS_ERR_OK;
 }
 
@@ -711,6 +698,42 @@ nova_int tls_system_roots_probe(nova_int skip_mask, nova_int *out_source,
     return n;
 }
 
+/* ── Startup trust binding (0.33 «сервис», пп.2–3) ─────────────────────────
+ * The root set is fingerprinted ONCE, at startup; the digest IS the binding
+ * identity. A different root set later = a different identity (no silent
+ * trust update). System roots: SHA-256 over every parsed cert's DER in chain
+ * order, from the SAME loader the handshake uses. */
+nova_int tls_system_roots_fingerprint(uint8_t *out32, nova_int *out_source) {
+    if (!out32) { return TLS_ERR_BADARG; }
+    mbedtls_x509_crt chain;
+    mbedtls_x509_crt_init(&chain);
+    char buf[256] = {0};
+    int source = 0;
+    int n = _tls_load_system_roots(&chain, 0, &source, buf, sizeof(buf));
+    if (out_source) { *out_source = source; }
+    if (n <= 0) {
+        mbedtls_x509_crt_free(&chain);
+        return TLS_ERR_INTERNAL;
+    }
+    mbedtls_sha256_context ctx;
+    mbedtls_sha256_init(&ctx);
+    int rc = mbedtls_sha256_starts(&ctx, 0);
+    for (const mbedtls_x509_crt *c = &chain; c && rc == 0; c = c->next) {
+        rc = mbedtls_sha256_update(&ctx, c->raw.p, c->raw.len);
+    }
+    if (rc == 0) { rc = mbedtls_sha256_finish(&ctx, out32); }
+    mbedtls_sha256_free(&ctx);
+    mbedtls_x509_crt_free(&chain);
+    return rc == 0 ? TLS_ERR_OK : TLS_ERR_INTERNAL;
+}
+
+/* Digest of custom trust material (custom_roots: nonempty trust_ref +
+ * digest of the material, п.2). */
+nova_int tls_sha256(const uint8_t *data, nova_int len, uint8_t *out32) {
+    if (!data || len <= 0 || !out32) { return TLS_ERR_BADARG; }
+    mbedtls_sha256(data, (size_t)len, out32, 0);
+    return TLS_ERR_OK;
+}
 /* ── Session construction (config builder is CONSUMED — freed either way) ── */
 
 intptr_t tls_client_new(intptr_t c, const uint8_t *sni, intptr_t sni_len, intptr_t *out_err) {
@@ -752,7 +775,6 @@ intptr_t tls_client_new(intptr_t c, const uint8_t *sni, intptr_t sni_len, intptr
 
     int rc = _tls_setup_common(s, MBEDTLS_SSL_IS_CLIENT);
     int err_code = TLS_ERR_INTERNAL;
-    int need_hostname = 0;
 
     if (rc == 0) {
         if (b->verify_mode == NOVA_TLS_VERIFY_SYSTEM) {
@@ -764,7 +786,6 @@ intptr_t tls_client_new(intptr_t c, const uint8_t *sni, intptr_t sni_len, intptr
             } else {
                 mbedtls_ssl_conf_ca_chain(&s->conf, &s->ca_chain, NULL);
                 mbedtls_ssl_conf_authmode(&s->conf, MBEDTLS_SSL_VERIFY_REQUIRED);
-                need_hostname = 1;
                 rc = 0;
             }
         } else if (b->verify_mode == NOVA_TLS_VERIFY_PEM) {
@@ -774,7 +795,6 @@ intptr_t tls_client_new(intptr_t c, const uint8_t *sni, intptr_t sni_len, intptr
             } else {
                 mbedtls_ssl_conf_ca_chain(&s->conf, &s->ca_chain, NULL);
                 mbedtls_ssl_conf_authmode(&s->conf, MBEDTLS_SSL_VERIFY_REQUIRED);
-                need_hostname = 1;
             }
         } else if (b->verify_mode == NOVA_TLS_VERIFY_PINNED) {
             if (b->pin_count == 0) {
@@ -788,12 +808,18 @@ intptr_t tls_client_new(intptr_t c, const uint8_t *sni, intptr_t sni_len, intptr
                 } else {
                     memcpy(s->pins, b->pins, b->pin_count * 32);
                     s->pin_count = b->pin_count;
-                    mbedtls_ssl_conf_authmode(&s->conf, MBEDTLS_SSL_VERIFY_OPTIONAL);
+                    /* Non-null, empty CA list: trust is supplied by the
+                     * pinned verifier, not by a machine-root fallback. */
+                    mbedtls_ssl_conf_ca_chain(&s->conf, &s->ca_chain, NULL);
+                    mbedtls_ssl_conf_authmode(&s->conf, MBEDTLS_SSL_VERIFY_REQUIRED);
                     mbedtls_ssl_conf_verify(&s->conf, _tls_verify_pinned_cb, s);
                 }
             }
-        } else { /* INSECURE */
-            mbedtls_ssl_conf_authmode(&s->conf, MBEDTLS_SSL_VERIFY_NONE);
+        } else {
+            /* No insecure mode exists: every verify_mode is handled above;
+             * reaching here means an unknown mode (internal error, fail closed). */
+            rc = TLS_ERR_INTERNAL;
+            err_code = TLS_ERR_INTERNAL;
         }
 
         if (rc == 0 && b->alpn_count > 0) {
@@ -822,7 +848,8 @@ intptr_t tls_client_new(intptr_t c, const uint8_t *sni, intptr_t sni_len, intptr
             rc = mbedtls_ssl_setup(&s->ssl, &s->conf);
             if (rc != 0) { err_code = TLS_ERR_INTERNAL; }
         }
-        if (rc == 0 && need_hostname) {
+        /* Wire SNI is independent of certificate verification policy. */
+        if (rc == 0) {
             rc = mbedtls_ssl_set_hostname(&s->ssl, sni_cstr);
             if (rc != 0) { err_code = TLS_ERR_INTERNAL; }
         }
@@ -1122,13 +1149,20 @@ nova_int tls_system_roots_probe(nova_int skip_mask, nova_int *out_source,
     if (out_detail_len) { *out_detail_len = 0; }
     return TLS_ERR_UNSUPPORTED;
 }
+nova_int tls_system_roots_fingerprint(uint8_t *out32, nova_int *out_source) {
+    (void)out32;
+    if (out_source) { *out_source = 0; }
+    return TLS_ERR_UNSUPPORTED;
+}
+nova_int tls_sha256(const uint8_t *data, nova_int len, uint8_t *out32) {
+    (void)data; (void)len; (void)out32; return TLS_ERR_UNSUPPORTED;
+}
 nova_int tls_cfg_verify_pem(intptr_t c, const uint8_t *pem, nova_int len) {
     (void)c; (void)pem; (void)len; return TLS_ERR_UNSUPPORTED;
 }
 nova_int tls_cfg_verify_pinned(intptr_t c, const uint8_t *hashes, nova_int count) {
     (void)c; (void)hashes; (void)count; return TLS_ERR_UNSUPPORTED;
 }
-nova_int tls_cfg_verify_insecure(intptr_t c) { (void)c; return TLS_ERR_UNSUPPORTED; }
 nova_int tls_cfg_alpn_add(intptr_t c, const uint8_t *proto, nova_int len) {
     (void)c; (void)proto; (void)len; return TLS_ERR_UNSUPPORTED;
 }

@@ -83,7 +83,7 @@ const LEAK_LIVE_SLOPE_THRESHOLD_BYTES f64 = 60000.0
 // request needed: the leak is per-connection pump churn (handshake flights +
 // close), not response-body volume — see stream.nv's flush_out/fill_from_tcp.
 fn leak_live_one(host str) Net -> bool {
-    match resolve(host, 443 as u16) {
+    match resolve(host, 443) {
         Err(_) => false
         Ok(addrs) => {
             if addrs.len() == 0 {
@@ -146,23 +146,19 @@ test "SLOW: [M-187-sustained-live-tls-resource-death] live-host-pool TLS churn �
                         }
                     }
                 }
-                println("[M-187-live] " + ok_count.to_str() + "/" + total.to_str() + " handshakes succeeded")
+                println("[M-187-live] ${ok_count.to_str()}/${total.to_str()} handshakes succeeded")
                 // Quorum gate: below quorum, this environment's network
                 // reachability is what failed, NOT the leak fix — pass
                 // without asserting rather than reporting a false
                 // leak-regression FAIL (test-conventions honesty:
                 // network-down != leak).
                 if ok_count * LEAK_LIVE_QUORUM_DEN < total * LEAK_LIVE_QUORUM_NUM {
-                    println("[M-187-live] SKIP-equivalent: quorum not met (" + ok_count.to_str() +
-                        "/" + total.to_str() + " < " + LEAK_LIVE_QUORUM_NUM.to_str() + "/" +
-                        LEAK_LIVE_QUORUM_DEN.to_str() + ") — network reachability, not a leak signal; not asserting")
+                    println("[M-187-live] SKIP-equivalent: quorum not met (${ok_count.to_str()}/${total.to_str()} < ${LEAK_LIVE_QUORUM_NUM.to_str()}/${LEAK_LIVE_QUORUM_DEN.to_str()}) — network reachability, not a leak signal; not asserting")
                 } else if n < 2.0 {
-                    println("[M-187-live] not enough post-warmup samples (n=" + n.to_str() +
-                        ") to compute a slope — not asserting")
+                    println("[M-187-live] not enough post-warmup samples (n=${n.to_str()}) to compute a slope — not asserting")
                 } else {
                     ro slope = (n * sxy - sx * sy) / (n * sxx - sx * sx)
-                    println("[M-187-live] GC-heap slope = " + slope.to_str() + " bytes/ok-conn (threshold " +
-                        LEAK_LIVE_SLOPE_THRESHOLD_BYTES.to_str() + ")")
+                    println("[M-187-live] GC-heap slope = ${slope.to_str()} bytes/ok-conn (threshold ${LEAK_LIVE_SLOPE_THRESHOLD_BYTES.to_str()})")
                     assert(slope < LEAK_LIVE_SLOPE_THRESHOLD_BYTES)
                 }
             }

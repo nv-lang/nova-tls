@@ -1,0 +1,306 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+module tls
+
+import std.net.{Net, TcpListener, TcpStream, SocketAddr, NetError, real_net, mock_net}
+import std.time.duration
+
+fn assert_tls_cancelled(e TlsError) {
+    match e {
+        Net(Cancelled) => { }
+        _ => panic("expected transport cancellation, got ${e}")
+    }
+}
+
+// The peer waits for release FROM the interrupted caller, not for a timer.
+// Thus a fast connection failure/EOF cannot masquerade as stalled cancellation.
+fn stalled_handshake(deadline bool) Net Time {
+    ro port_ch = Channel[u16].new(1)
+    ro release_ch = Channel[int].new(1)
+    supervised {
+        spawn {
+            consume listener = TcpListener.bind(SocketAddr.loopback(0))!!
+            port_ch.tx.send(listener.local_port())
+            consume peer = listener.accept()!!
+            listener.close()
+            ro _release = release_ch.rx.recv()
+            peer.close()
+        }
+        spawn {
+            ro port = port_ch.rx.recv() ?? (0 as u16)
+            consume tcp = TcpStream.connect(SocketAddr.loopback(port as int))!!
+            ro cfg = ClientConfig.new("localhost").verification(VerificationMode.CustomRoots(fixture_cert()))
+            mut exits = AtomicInt.new(0)
+            ro started = Timestamp.now().unix_millis()
+            with ResourceTrace = effect ResourceTrace {
+                on_resource_enter(_label) -> () { }
+                on_resource_exit(label, _outcome, _duration_ms, _overrun) -> () {
+                    if label == "NativeTlsSession" { ro _previous = exits.fetch_add(1) }
+                }
+            } {
+                if deadline {
+                    ro _timeout_projection = with Fail[TimeoutError] = |_e| { 0 } {
+                        supervised(timeout: 60.to_millis()) {
+                            match TlsStream.connect(tcp, cfg) {
+                                Ok(consume unexpected) => { unexpected.close(); panic("peer never spoke TLS") }
+                                Err(e) => { assert_tls_cancelled(e) }
+                            }
+                        }
+                        1
+                    }
+                    // The operation's Cancelled is mandatory. A nested scope
+                    // may additionally project TimeoutError at its join gate.
+                    assert(Timestamp.now().unix_millis() - started >= 40)
+                } else {
+                    ro token = CancelToken.new()
+                    supervised(cancel: token) {
+                        spawn { 60.to_millis().sleep(); token.cancel() }
+                        match TlsStream.connect(tcp, cfg) {
+                            Ok(consume unexpected) => { unexpected.close(); panic("peer never spoke TLS") }
+                            Err(e) => { assert_tls_cancelled(e) }
+                        }
+                    }
+                }
+            }
+            assert(exits.load() == 1)
+            assert(Timestamp.now().unix_millis() - started < 1500)
+            release_ch.tx.send(1)
+        }
+    }
+}
+
+fn stalled_tls_io(writing bool, deadline bool) Net Time {
+    ro port_ch = Channel[u16].new(1)
+    ro ready_ch = Channel[int].new(1)
+    ro release_ch = Channel[int].new(1)
+    supervised {
+        spawn {
+            consume listener = TcpListener.bind(SocketAddr.loopback(0))!!
+            port_ch.tx.send(listener.local_port())
+            consume tcp = listener.accept()!!
+            listener.close()
+            consume peer = must_tls(TlsStream.accept(tcp, ServerConfig.new(fixture_cert(), fixture_key())))
+            ready_ch.tx.send(1)
+            ro _release = release_ch.rx.recv()
+            peer.abort()
+        }
+        spawn {
+            ro port = port_ch.rx.recv() ?? (0 as u16)
+            consume tcp = TcpStream.connect(SocketAddr.loopback(port as int))!!
+            ro cfg = ClientConfig.new("localhost").verification(VerificationMode.CustomRoots(fixture_cert()))
+            consume stream = must_tls(TlsStream.connect(tcp, cfg))
+            ro _ready = ready_ch.rx.recv()
+            mut data []u8 = []u8.new()
+            data.resize(64 * 1024, 7 as u8)
+            ro started = Timestamp.now().unix_millis()
+            if deadline {
+                ro _timeout_projection = with Fail[TimeoutError] = |_e| { 0 } {
+                    supervised(timeout: 60.to_millis()) { run_stalled_io(stream, data, writing) }
+                    1
+                }
+                assert(Timestamp.now().unix_millis() - started >= 40)
+            } else {
+                ro token = CancelToken.new()
+                supervised(cancel: token) {
+                    spawn { 60.to_millis().sleep(); token.cancel() }
+                    run_stalled_io(stream, data, writing)
+                }
+            }
+            stream.abort()
+            assert(Timestamp.now().unix_millis() - started < 1500)
+            release_ch.tx.send(1)
+        }
+    }
+}
+
+fn run_stalled_io(mut stream TlsStream, data []u8, writing bool) Net -> () {
+    if writing {
+        // 64 MiB exceeds loopback send buffering; reuse one 64 KiB buffer.
+        for i in 0..1024 {
+            match stream.write_all(data) {
+                Ok(_) => { }
+                Err(e) => { assert_tls_cancelled(e); return }
+            }
+        }
+        panic("stalled peer unexpectedly accepted 64 MiB")
+    } else {
+        match stream.read_bytes(1) {
+            Ok(_) => panic("stalled peer unexpectedly sent data")
+            Err(e) => { assert_tls_cancelled(e) }
+        }
+    }
+}
+
+test "controlled TLS handshake, read and write cancellation and deadline" {
+    with Net = real_net() {
+        for i in 0..5 {
+            stalled_handshake(false)
+            stalled_handshake(true)
+            stalled_tls_io(false, false)
+            stalled_tls_io(false, true)
+            stalled_tls_io(true, false)
+            stalled_tls_io(true, true)
+        }
+    }
+}
+
+// Controlled backpressured close backend: the write waits on an actual
+// libuv read from the same established loopback transport. The peer cannot
+// release it before close returns, so neither EOF nor a timer fakes success.
+fn controlled_graceful_close(deadline bool) Net Time {
+    ro ports = Channel[u16].new(1)
+    ro release = Channel[int].new(1)
+    supervised {
+        spawn {
+            consume listener = TcpListener.bind(SocketAddr.loopback(0))!!
+            ports.tx.send(listener.local_port())
+            consume tcp = listener.accept()!!
+            listener.close()
+            consume peer = must_tls(TlsStream.accept(tcp, ServerConfig.new(fixture_cert(), fixture_key())))
+            ro _release = release.rx.recv()
+            peer.abort()
+        }
+        spawn {
+            ro port = ports.rx.recv() ?? (0 as u16)
+            consume tcp = TcpStream.connect(SocketAddr.loopback(port as int))!!
+            consume stream = must_tls(TlsStream.connect(tcp,
+                ClientConfig.new("localhost").verification(VerificationMode.CustomRoots(fixture_cert()))))
+            mut cancelled = AtomicInt.new(0)
+            mut closes = AtomicInt.new(0)
+            mut exits = AtomicInt.new(0)
+            ro started = Timestamp.now().unix_millis()
+            with ResourceTrace = effect ResourceTrace {
+                on_resource_enter(_label) -> () { }
+                on_resource_exit(label, _outcome, _duration_ms, _overrun) -> () {
+                    if label == "TlsStream" { ro _previous = exits.fetch_add(1) }
+                }
+            } {
+                with Net = effect Net {
+                    write(transport TcpStream, _data []u8) -> Result[int, NetError] {
+                        mut buf []u8 = []u8.new()
+                        buf.resize(1, 0 as u8)
+                        with Net = real_net() {
+                            ro result = Net.read(transport, buf)
+                            match result {
+                                Err(e) => {
+                                    match e {
+                                        Cancelled => { ro _previous = cancelled.fetch_add(1) }
+                                        _ => panic("close backend returned ${e}")
+                                    }
+                                }
+                                Ok(_) => panic("close backend was released before caller returned")
+                            }
+                            result
+                        }
+                    }
+                    close_stream(transport TcpStream) -> () {
+                        ro _previous = closes.fetch_add(1)
+                        with Net = real_net() { Net.close_stream(transport) }
+                    }
+                } {
+                    if deadline {
+                        ro _projection = with Fail[TimeoutError] = |_e| { 0 } {
+                            supervised(timeout: 60.to_millis()) { stream.close() }
+                            1
+                        }
+                    } else {
+                        ro token = CancelToken.new()
+                        supervised(cancel: token) {
+                            spawn { 60.to_millis().sleep(); token.cancel() }
+                            stream.close()
+                        }
+                    }
+                }
+            }
+            release.tx.send(1)
+            assert(cancelled.load() == 1 && closes.load() == 1 && exits.load() == 1)
+            ro elapsed = Timestamp.now().unix_millis() - started
+            assert(elapsed >= 40 && elapsed < 1500)
+        }
+    }
+}
+
+test "backpressured graceful close cancellation and deadline discharge exactly once" {
+    with Net = real_net() {
+        for i in 0..5 {
+            controlled_graceful_close(false)
+            controlled_graceful_close(true)
+        }
+    }
+}
+
+type AbortProbeError { code int }
+
+test "effect unwind frees native session and TCP exactly once during handshake and graceful close" {
+    for closing in [false, true] {
+        mut closes int = 0
+        mut exits int = 0
+        mut interrupts int = 0
+        with ResourceTrace = effect ResourceTrace {
+            on_resource_enter(_label) -> () { }
+            on_resource_exit(label, _outcome, _duration_ms, _overrun) -> () {
+                if label == "NativeTlsSession" || label == "TlsStream" { exits += 1 }
+            }
+        } {
+            ro _caught = with Fail[AbortProbeError] = effect Fail {
+                fail(_e) -> never { interrupts += 1; interrupt 1 }
+            } {
+                with Net = effect Net {
+                    connect(addr SocketAddr) -> Result[TcpStream, NetError] {
+                        with Net = mock_net() { Net.connect(addr) }
+                    }
+                    write(_stream TcpStream, _data []u8) -> Result[int, NetError] {
+                        throw AbortProbeError { code: 1 }
+                    }
+                    close_stream(_stream TcpStream) -> () { closes += 1 }
+                } {
+                    consume tcp = TcpStream.connect(SocketAddr.loopback(0))!!
+                    ro cfg = ClientConfig.new("localhost")
+                    if closing {
+                        ro c = build_client_cfg(cfg)!!
+                        mut err int = 0
+                        ro name = "localhost".bytes()
+                        ro session = unsafe { tls_client_new(c, name.ptr(), name.len(), &err) }
+                        assert((session as int) != 0)
+                        consume stream = TlsStream.new(tcp, session, []u8.new())
+                        stream.close()
+                    } else {
+                        match TlsStream.connect(tcp, cfg) {
+                            Ok(consume unexpected) => { unexpected.close(); panic("write must interrupt") }
+                            Err(_) => panic("write must exit by effect, not Result")
+                        }
+                    }
+                }
+                0
+            }
+            assert(interrupts == 1)
+        }
+        assert(closes == 1)
+        assert(exits == 1)
+    }
+}
+
+test "scope cleanup aborts without a ciphertext write" {
+    mut writes int = 0
+    mut closes int = 0
+    with Net = effect Net {
+        connect(addr SocketAddr) -> Result[TcpStream, NetError] {
+            with Net = mock_net() { Net.connect(addr) }
+        }
+        write(_stream TcpStream, data []u8) -> Result[int, NetError] {
+            writes += 1
+            Ok(data.len())
+        }
+        close_stream(_stream TcpStream) -> () { closes += 1 }
+    } {
+        consume tcp = TcpStream.connect(SocketAddr.loopback(0))!!
+        ro c = build_client_cfg(ClientConfig.new("localhost"))!!
+        mut err int = 0
+        ro name = "localhost".bytes()
+        ro session = unsafe { tls_client_new(c, name.ptr(), name.len(), &err) }
+        assert((session as int) != 0)
+        // ClientHello is deliberately still queued: old graceful cleanup writes.
+        consume stream = TlsStream.new(tcp, session, []u8.new()) { }
+    }
+    assert(writes == 0)
+    assert(closes == 1)
+}

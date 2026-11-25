@@ -19,8 +19,9 @@ module tls
 export type VerificationMode enum
     | SystemRoots                   // machine roots: OS store, else bundle, else Mozilla list (roots.nv) — default
     | CustomRoots([]u8)             // свой CA-bundle (PEM bytes) — private CA / corp PKI
-    | Pinned([][]u8)                // SPKI SHA-256 pinning (32-байтные хеши)
-    | InsecureSkipVerify            // принять ЛЮБОЙ серт. ТОЛЬКО тесты
+    | Pinned([][]u8)                // SPKI SHA-256 trust anchors; hostname/validity/profile still required
+    // insecure-режима НЕ существует: проверка цепочки и hostname обязательна
+    // всегда (0.33 «сервис», пункты 1/2 постановки production-rework).
 
 /// Server-side режим аутентификации клиента (mTLS; D-блок B).
 #stable(since = "0.1")
@@ -54,6 +55,17 @@ export fn TlsVersion.from_wire(code int) -> Option[TlsVersion] {
     else { None }
 }
 
+/// П.5 постановки (0.33 «сервис»): proxy.mode none/http/https.
+/// `None` — прямое соединение: endpoint и secret_ref КОНСТРУКТИВНО
+/// отсутствуют (enum без payload'а — «none требует endpoint=null»
+/// выполняется структурой, а не проверкой). Ambient proxy/auth НЕ
+/// существуют: переменные окружения (HTTP_PROXY/HTTPS_PROXY и т.п.) этим
+/// слоем не читаются НИКОГДА — маршрут задаёт только явный `ProxyMode`.
+export type ProxyMode enum
+    | None
+    | Http(str)     // endpoint "host:port" — plaintext HTTP CONNECT-туннель
+    | Https(str)    // endpoint "host:port" — CONNECT поверх TLS к прокси
+
 // ─── ClientConfig ─────────────────────────────────────────────────────────────
 
 /// Конфиг TLS-клиента. SNI (`server_name`) ОБЯЗАТЕЛЕН — единственный
@@ -67,6 +79,8 @@ export type ClientConfig {
     verification    VerificationMode
     client_cert_pem []u8                // mTLS: цепочка серта клиента (пусто = нет)
     client_key_pem  []u8                // mTLS: приватный ключ клиента
+    proxy           ProxyMode           // маршрут: None = напрямую (endpoint/secret нет)
+    trust_digest    []u8                // 32 байта digest привязанного TrustBundle (пусто = не привязан)
 }
 
 /// Дефолтный клиент-конфиг: SystemRoots + ALPN `["http/1.1"]`, без mTLS.
@@ -77,6 +91,8 @@ export fn ClientConfig.new(server_name str) -> ClientConfig => {
     verification: VerificationMode.SystemRoots,
     client_cert_pem: []u8.new(),
     client_key_pem: []u8.new(),
+    proxy: ProxyMode.None,
+    trust_digest: []u8.new(),
 }
 
 /// Мутирующее беглое свойство: заменяет ALPN-список (D117 AMEND-2 / D409).
@@ -90,7 +106,12 @@ export fn ClientConfig mut @alpn_protocols(protocols []str) -> @ {
 }
 
 /// Мутирующее беглое свойство: заменяет режим верификации сертификата.
-#stable(since = "0.1")
+///
+/// ПОРЯДОК ВЫЗОВОВ (контракт): если конфиг привязан через `@trust_bundle`,
+/// смена режима этим сеттером НЕ сбрасывает привязанный digest — соединение
+/// будет отказано в connect («bound trust digest does not correspond…»),
+/// fail-closed, но с причиной «порядок вызовов». Перевяжите заново:
+/// `@trust_bundle` ПОСЛЕ `@verification` ставит режим и digest согласованно.
 export fn ClientConfig mut @verification(mode VerificationMode) -> @ {
     @verification = mode
 }
@@ -100,6 +121,32 @@ export fn ClientConfig mut @verification(mode VerificationMode) -> @ {
 export fn ClientConfig mut @client_cert(cert_pem []u8, key_pem []u8) -> @ {
     @client_cert_pem = cert_pem
     @client_key_pem = key_pem
+}
+
+/// Мутирующее беглое свойство: маршрут соединения (proxy.mode).
+/// Только явное значение: ambient-прокси/ambient-auth не существуют.
+/// Маршрут читает ТОЛЬКО `dial_tls` (единственный источник истины —
+/// `config.proxy`); `TlsStream.connect` принимает уже подключённый
+/// TcpStream и маршрутизацией не занимается.
+export fn ClientConfig mut @proxy(mode ProxyMode) -> @ {
+    @proxy = mode
+}
+
+/// Привязать конфиг к TrustBundle (0.33 «сервис», п.3): ставит режим
+/// верификации из bundle И digest, с которым handshake ОБЯЗАН свериться
+/// перед рукопожатием. Смена набора корней после построения bundle =
+/// отказ при connect, не тихое обновление доверия.
+///
+/// ИЗВЕСТНОЕ ОГРАНИЧЕНИЕ стоимости: префлайт-сверка для SystemRoots
+/// загружает и парсит машинное OS-хранилище целиком при КАЖДОМ connect
+/// привязанного конфига, после чего tls_client_new загружает его ещё раз —
+/// двойная стоимость на соединение. Для long-lived сервисных соединений
+/// (один connect на жизнь) приемлемо; кэш машинного fingerprint с
+/// инвалидацией по смене корней — отдельная постановка (честная
+/// инвалидация «по смене» без polling невозможна).
+export fn ClientConfig mut @trust_bundle(bundle TrustBundle) -> @ {
+    @verification = bundle.to_verification()
+    @trust_digest = bundle.fingerprint()
 }
 
 // ─── ServerConfig ─────────────────────────────────────────────────────────────

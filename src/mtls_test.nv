@@ -143,3 +143,45 @@ test "T5-Optional: клиент БЕЗ серта тоже принят (auth о
         }
     }
 }
+
+// ─── client_identity_ref: полнота identity (0.33 «сервис», п.2) ───────────────
+
+test "T5-Identity-NEG: серт без ключа — отказ до первого TLS-байта (identity неполна)" {
+    with Net = real_net() {
+        ro ch_port = Channel[u16].new(1)
+        supervised(timeout: 15000.to_millis()) {
+            spawn {
+                consume lst = TcpListener.bind(SocketAddr.loopback(0))!!
+                ch_port.tx.send(lst.local_port())
+                ro accepted = lst.accept()
+                lst.close()
+                mut conn = accepted!!
+                // Клиент не дошёл до handshake: accept увидит EOF/обрыв.
+                match TlsStream.accept(conn, ServerConfig.new(fixture_cert(), fixture_key())) {
+                    Ok(consume tls) => { tls.close() }
+                    Err(_) => { }
+                }
+            }
+            spawn {
+                ro port = match ch_port.rx.recv() { Some(p) => p, None => 0 as u16 }
+                assert(port > 0)
+                consume conn = TcpStream.connect(SocketAddr.loopback(port as int))!!
+                // client_identity_ref = «половина identity»: серт есть, ключа нет.
+                mut cfg = ClientConfig.new("localhost")
+                cfg.client_cert(client_leaf(), []u8.new())
+                match TlsStream.connect(conn, cfg) {
+                    Ok(consume tls) => {
+                        tls.close()
+                        panic("half identity must not handshake")
+                    }
+                    Err(e) => {
+                        match e {
+                            Internal(m) => { assert(m.contains("BOTH cert and key")) }
+                            _ => panic("expected Internal(identity), got ${e}")
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

@@ -72,11 +72,10 @@ export fn TlsStream.accept(consume stream TcpStream, config ServerConfig) Net ->
         // ([M-187-sustained-live-tls-resource-death] фикс).
         mut scratch []u8 = []u8.new()
         // См. client.nv: pump по view-borrow; wrap — прямо в return.
-        match pump_handshake(stream, session, scratch) {
-            Ok(_)  => { return Ok(TlsStream.new(stream, session, scratch)) }  // дизарм: stream → new
-            Err(e) => {
-                tls_free(session)
-                return Err(e)                  // cleanup закрывает stream
+        consume owned_session = NativeTlsSession.new(session) {
+            match pump_handshake(stream, session, scratch) {
+                Ok(_) => { return Ok(TlsStream.new(stream, owned_session.release(), scratch)) }
+                Err(e) => { return Err(e) }
             }
         }
     }

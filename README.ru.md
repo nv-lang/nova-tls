@@ -4,8 +4,24 @@
 
 TLS-клиент/сервер для [Nova](https://nv-lang.org) — рукопожатие клиента и
 сервера, режимы верификации сертификата (системные корни / кастомный CA /
-SPKI-пиннинг / insecure-skip-verify для тестов), взаимный TLS (mTLS) и
-соответствие `io.Read`/`io.Write` поверх `std.net.TcpStream`.
+SPKI-пиннинг — проверка цепочки и hostname обязательна всегда; insecure-режима
+не существует), взаимный TLS (mTLS), явная прокси-маршрутизация (`none` /
+`http` CONNECT-туннель / `https` — явный отказ вместо тихого plaintext-спуска;
+ambient-прокси и ambient-credentials не читаются НИКОГДА), startup-привязка
+доверия (`TrustBundle`: набор корней снимается в fingerprint один раз,
+identity `sha256:<hex>`; смена набора корней = НОВАЯ identity —
+`ClientConfig @trust_bundle` заставляет handshake отказаться при расхождении
+вместо тихого пере-доверия) и соответствие
+`io.Read`/`io.Write` поверх `std.net.TcpStream`.
+
+Соединение по явному маршруту — `dial_tls(host, port, config)`: маршрут
+читается из `config.proxy` (по умолчанию `ProxyMode.None`). `TlsStream.connect`
+принимает уже подключённый `TcpStream` и сам ничего не маршрутизирует.
+Закрытие: `close()` — graceful (close_notify → закрытие TCP); scope-cleanup —
+всегда `@abort()` — беспарковый разбор БЕЗ TLS-alert (в I/O cleanup не
+паркуется никогда); когда peer должен увидеть чистый TLS-EOF — зовите
+`close()` явно. Чтение: close_notify peer'а выглядит как чистый TLS-EOF
+(пустое чтение без ошибки).
 
 Бэкенд: [mbedTLS](https://www.trustedfirmware.org/projects/mbed-tls/) через
 тонкую C-прослойку (`native/tls_c_shim.c`) — чистый C, для сборки этого

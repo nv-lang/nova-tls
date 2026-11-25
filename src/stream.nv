@@ -46,13 +46,22 @@ import std.net.{Net, TcpStream}
 // просто идёт доп. проходом existing while-циклов (корректность не меняется).
 const TLS_CHUNK int = 4 * 1024
 
+// Own the sans-I/O session BEFORE the first parking Net call. Its callbacks
+// run synchronously inside FFI, never retaining transport buffers or fibers.
+// Scope cleanup therefore frees it even when a handshake exits by an effect.
+type NativeTlsSession consume { handle CTlsHandle }
+fn NativeTlsSession.new(handle CTlsHandle) -> NativeTlsSession => { handle }
+fn NativeTlsSession consume @close() -> () { tls_free(@handle) }
+fn NativeTlsSession consume @release() -> CTlsHandle => @handle
+fn NativeTlsSession consume @cleanup(_outcome ScopeOutcome) -> () { @close() }
+
 /// Зашифрованный поток поверх `TcpStream`. MUST-CONSUME (D133): разряжается
-/// ТОЛЬКО `consume @close()`; use-after-close = compile error. Structural
+/// `consume @close()` / `consume @abort()` or scope cleanup; use-after-close = compile error. Structural
 /// `io.Read`/`io.Write` — `@read`/`@write`/`@flush`.
 #stable(since = "0.1")
 export type TlsStream consume {
     priv consume tcp TcpStream   // underlying transport (владение забрано при handshake)
-    priv session CTlsHandle      // mbedTLS-сессия в шиме (освобождается в @close)
+    priv session CTlsHandle      // owned native state, freed by abort
     // Переиспользуемый ciphertext-скретч (вход/выход пампинга) — ОДИН на
     // весь жизненный цикл стрима, заведён ЕЩЁ до конструирования (передаётся
     // сквозь `pump_handshake` во время connect/accept) и живёт до `@close`.
@@ -363,26 +372,28 @@ export fn TlsStream @peer_cert_der(i int) -> Option[[]u8] {
 
 // ─── Закрытие (D-блок D) ──────────────────────────────────────────────────────
 
-/// Graceful close: best-effort close_notify → close underlying TCP → освободить
-/// сессию. Возврат `()` — зеркало `TcpStream.close` (ошибка отправки alert'а
-/// при закрытии вызывающему неактуальна). Use-after-close = compile error.
+/// Explicit graceful close. May park while flushing close_notify; supervise
+/// this call with a deadline when the peer is not trusted to keep reading.
+/// An effect unwind still aborts both resources through the owning scope.
 #stable(since = "0.1")
-export fn TlsStream consume @close() Net {
-    tls_send_close_notify(@session)
-    // best-effort: peer мог уже уйти, итог сознательно не разбираем (см.
-    // докстрок функции — ошибка отправки alert'а при закрытии неактуальна).
-    // Именованный discard-биндинг, не swallow-match (nv-coding-style §4);
-    // `.ok()` — genuine-absence (D85) поверх best-effort Result-вызова.
-    ro _sent = flush_out(@tcp, @session, @scratch).ok()
+export fn TlsStream consume @close() Net { graceful_close(@) }
+
+fn graceful_close(consume stream TlsStream) Net {
+    consume stream {
+        tls_send_close_notify(stream.session)
+        ro _sent = flush_out(stream.tcp, stream.session, stream.scratch).ok()
+        // The scope's non-parking cleanup aborts on success and on unwind.
+    }
+}
+
+/// Abort without sending or flushing any TLS alert. TCP close is deferred to
+/// its owning loop; its own pending-operation references protect late callbacks.
+export fn TlsStream consume @abort() Net {
     @tcp.close()
     tls_free(@session)
 }
 
-/// D188 `Cleanup[never]`-имплементация (Plan 201): cleanup = `@close()`
-/// (graceful close_notify → закрытие TCP → освобождение сессии). Делает
-/// `TlsStream` пригодным для `consume s = … { … }` / `consume s { … }`
-/// scope-block'ов — сокет/сессия не утекают ни на одном пути выхода.
+/// Scope exit is always abort, including normal exit. Call close explicitly
+/// when graceful peer notification is desired; cleanup must never park in I/O.
 #stable(since = "0.1")
-export fn TlsStream consume @cleanup(_outcome ScopeOutcome) -> () {
-    @close()
-}
+export fn TlsStream consume @cleanup(_outcome ScopeOutcome) -> () { @abort() }

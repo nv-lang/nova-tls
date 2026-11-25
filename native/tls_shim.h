@@ -43,9 +43,14 @@ intptr_t tls_cfg_verify_system(intptr_t c);
  * *out_detail_len, min(cap, len) copied). skip_mask: 1 = skip OS, 2 = skip bundle. */
 intptr_t tls_system_roots_probe(intptr_t skip_mask, intptr_t* out_source,
                                 uint8_t* detail, intptr_t cap, intptr_t* out_detail_len);
+/* Startup trust binding: SHA-256 of the exact root material a SystemRoots
+ * handshake loads (per-cert DER, chain order); *out_source names the loader
+ * source (1 OS / 2 bundle / 3 embedded). TLS_ERR_* on failure. */
+intptr_t tls_system_roots_fingerprint(uint8_t* out32, intptr_t* out_source);
+/* SHA-256 of custom trust material (custom_roots digest). */
+intptr_t tls_sha256(const uint8_t* data, intptr_t len, uint8_t* out32);
 intptr_t tls_cfg_verify_pem(intptr_t c, const uint8_t* pem, intptr_t len);
 intptr_t tls_cfg_verify_pinned(intptr_t c, const uint8_t* hashes, intptr_t count);
-intptr_t tls_cfg_verify_insecure(intptr_t c);
 intptr_t tls_cfg_alpn_add(intptr_t c, const uint8_t* proto, intptr_t len);
 intptr_t tls_cfg_cert_key_pem(intptr_t c, const uint8_t* cert, intptr_t clen,
                               const uint8_t* key, intptr_t klen);
