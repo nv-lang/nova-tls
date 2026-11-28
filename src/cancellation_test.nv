@@ -2,6 +2,10 @@
 module tls
 
 import std.net.{Net, TcpListener, TcpStream, SocketAddr, NetError, real_net, mock_net}
+// Library Chan (std.concurrency.nvchan), NOT the compiler-intrinsic Channel:
+// the intrinsic is recognized by NAME and fails to resolve when this test
+// peer is compiled in a consumer's dep context (registry #2053).
+import std.concurrency.nvchan.{Chan}
 import std.time.duration
 
 fn assert_tls_cancelled(e TlsError) {
@@ -14,12 +18,12 @@ fn assert_tls_cancelled(e TlsError) {
 // The peer waits for release FROM the interrupted caller, not for a timer.
 // Thus a fast connection failure/EOF cannot masquerade as stalled cancellation.
 fn stalled_handshake(deadline bool) Net Time {
-    ro port_ch = Channel[u16].new(1)
-    ro release_ch = Channel[int].new(1)
+    ro port_ch = Chan[u16].new(1)
+    ro release_ch = Chan[int].new(1)
     supervised {
         spawn {
             consume listener = TcpListener.bind(SocketAddr.loopback(0))!!
-            port_ch.tx.send(listener.local_port())
+            ro _port_sent = port_ch.tx.send(listener.local_port() as u16)
             consume peer = listener.accept()!!
             listener.close()
             ro _release = release_ch.rx.recv()
@@ -63,23 +67,23 @@ fn stalled_handshake(deadline bool) Net Time {
             }
             assert(exits.load() == 1)
             assert(Timestamp.now().unix_millis() - started < 1500)
-            release_ch.tx.send(1)
+            ro _release_sent = release_ch.tx.send(1)
         }
     }
 }
 
 fn stalled_tls_io(writing bool, deadline bool) Net Time {
-    ro port_ch = Channel[u16].new(1)
-    ro ready_ch = Channel[int].new(1)
-    ro release_ch = Channel[int].new(1)
+    ro port_ch = Chan[u16].new(1)
+    ro ready_ch = Chan[int].new(1)
+    ro release_ch = Chan[int].new(1)
     supervised {
         spawn {
             consume listener = TcpListener.bind(SocketAddr.loopback(0))!!
-            port_ch.tx.send(listener.local_port())
+            ro _port_sent = port_ch.tx.send(listener.local_port() as u16)
             consume tcp = listener.accept()!!
             listener.close()
             consume peer = must_tls(TlsStream.accept(tcp, ServerConfig.new(fixture_cert(), fixture_key())))
-            ready_ch.tx.send(1)
+            ro _ready_sent = ready_ch.tx.send(1)
             ro _release = release_ch.rx.recv()
             peer.abort()
         }
@@ -107,7 +111,7 @@ fn stalled_tls_io(writing bool, deadline bool) Net Time {
             }
             stream.abort()
             assert(Timestamp.now().unix_millis() - started < 1500)
-            release_ch.tx.send(1)
+            ro _release_sent = release_ch.tx.send(1)
         }
     }
 }
@@ -147,12 +151,12 @@ test "controlled TLS handshake, read and write cancellation and deadline" {
 // libuv read from the same established loopback transport. The peer cannot
 // release it before close returns, so neither EOF nor a timer fakes success.
 fn controlled_graceful_close(deadline bool) Net Time {
-    ro ports = Channel[u16].new(1)
-    ro release = Channel[int].new(1)
+    ro ports = Chan[u16].new(1)
+    ro release = Chan[int].new(1)
     supervised {
         spawn {
             consume listener = TcpListener.bind(SocketAddr.loopback(0))!!
-            ports.tx.send(listener.local_port())
+            ro _port_sent = ports.tx.send(listener.local_port() as u16)
             consume tcp = listener.accept()!!
             listener.close()
             consume peer = must_tls(TlsStream.accept(tcp, ServerConfig.new(fixture_cert(), fixture_key())))
@@ -211,7 +215,7 @@ fn controlled_graceful_close(deadline bool) Net Time {
                     }
                 }
             }
-            release.tx.send(1)
+            ro _release_sent = release.tx.send(1)
             assert(cancelled.load() == 1 && closes.load() == 1 && exits.load() == 1)
             ro elapsed = Timestamp.now().unix_millis() - started
             assert(elapsed >= 40 && elapsed < 1500)
