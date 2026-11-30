@@ -396,4 +396,4 @@ export fn TlsStream consume @abort() Net {
 /// Scope exit is always abort, including normal exit. Call close explicitly
 /// when graceful peer notification is desired; cleanup must never park in I/O.
 #stable(since = "0.1")
-export fn TlsStream consume @cleanup(_outcome ScopeOutcome) -> () { @abort() }
+export fn TlsStream consume @cleanup(_outcome ScopeOutcome) Net -> () { @abort() }
