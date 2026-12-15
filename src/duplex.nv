@@ -12,12 +12,16 @@ type SplitSession {
     output Mutex
     owners *mut AtomicInt
     broken *mut AtomicBool
+    // Set once, at the split of a stream already broken by a refused
+    // write_all_idle piece, and never changed. The reader may look at it
+    // without the output lock; `broken` above belongs to the writer.
+    refused bool
 }
 
-fn SplitSession.new(handle CTlsHandle) -> SplitSession {
+fn SplitSession.new(handle CTlsHandle, refused bool) -> SplitSession {
     mut owners = AtomicInt.new(2)
     mut broken = AtomicBool.new(false)
-    SplitSession { handle, engine: Mutex.new(), output: Mutex.new(), owners: &owners, broken: &broken }
+    SplitSession { handle, engine: Mutex.new(), output: Mutex.new(), owners: &owners, broken: &broken, refused }
 }
 
 fn SplitSession @release() {
@@ -54,7 +58,7 @@ export fn TlsStream consume @into_split() -> (TlsReadHalf, TlsWriteHalf) {
     // breakage to the shared state: both halves refuse from here on.
     ro was_broken = @broken.load()
     if was_broken { discard_out(@session, @scratch) }
-    ro shared = SplitSession.new(@session)
+    ro shared = SplitSession.new(@session, was_broken)
     if was_broken { shared.broken.store(true) }
     consume outbound = @tcp.share()
     return split_owners(TlsReadHalf.new(@tcp, shared, @scratch),
@@ -174,8 +178,8 @@ fn split_decrypt(shared SplitSession, mut buf []u8) -> Result[PlainStep, TlsErro
 }
 
 fn TlsReadHalf mut @read_step(mut buf []u8) Net -> Result[int, TlsError] {
-    // An interrupted output ends the connection for the reader as well.
-    if @shared.broken.load() { return Err(TlsError.Internal("TLS output interrupted")) }
+    // Only the permanent mark: `broken` is set around every ordinary write.
+    if @shared.refused { return Err(TlsError.Internal("TLS output interrupted")) }
     if @eof || buf.len() == 0 { return Ok(0) }
     while true {
         ro step = match split_decrypt(@shared, buf) {

@@ -354,3 +354,66 @@ test "TLS duplex: deadline interrupts a backpressured server response and releas
         }
     }
 }
+
+test "TLS duplex: a parked write permits a concurrent read" {
+    with Net = real_net() {
+        ro ports = Chan[u16].new(1)
+        supervised {
+            spawn {
+                consume lst = TcpListener.bind(SocketAddr.loopback(0))!!
+                ro _sent = ports.tx.send(lst.local_port() as u16)
+                consume tcp = lst.accept()!!
+                lst.close()
+                consume peer = must_tls(TlsStream.accept_until(tcp, ServerConfig.new(fixture_cert(), fixture_key()), Monotonic.now() + 5.to_seconds()))
+                peer.write_all("pong".bytes())!!
+                assert(peer.read_text(64)!! == "ping")
+                assert(peer.read_bytes(64)!!.len() == 0)
+                peer.close()
+            }
+            spawn {
+                ro port = (ports.rx.recv() ?? (0 as u16)) as int
+                consume tcp = TcpStream.connect(SocketAddr.loopback(port))!!
+                ro cfg = ClientConfig.new("localhost").verification(VerificationMode.CustomRoots(fixture_cert()))
+                consume stream = must_tls(TlsStream.connect(tcp, cfg))
+                consume (reader, writer) = stream.into_split()
+                ro reading = Chan[int].new(1)
+                ro written = Chan[int].new(1)
+                supervised {
+                    spawn consume reader {
+                        ro _ready = reading.rx.recv()
+                        check_parked_reply(reader, written.tx)
+                    }
+                    spawn consume writer {
+                        with Net = parked_write(reading.tx, written.rx) {
+                            writer.write_all("ping".bytes())!!
+                        }
+                        writer.close()
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn check_parked_reply(consume reader TlsReadHalf, release ChanTx[int]) Net {
+    ro ok = match reader.read_bytes(64) {
+        Ok(data) => (data.to_str() ?? "") == "pong"
+        Err(_) => false
+    }
+    ro _sent = release.send(1)
+    reader.close()
+    assert(ok)
+}
+
+fn parked_write(ready ChanTx[int], release ChanRx[int]) -> Effect[Net] {
+    mut entered = AtomicBool.new(false)
+    return effect Net {
+        write(transport TcpStream, data []u8) -> Result[int, NetError] {
+            if !entered.swap(true) {
+                ro _sent = ready.send(1)
+                ro _go = release.recv()
+            }
+            with Net = real_net() { Net.write(transport, data) }
+        }
+    }
+}
