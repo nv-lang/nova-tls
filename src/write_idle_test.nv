@@ -1,0 +1,473 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+module tls
+
+// TlsStream.write_all_idle: loopback only. The peer never leaves the machine.
+
+import std.net.{Net, NetError, TcpListener, TcpStream, SocketAddr, real_net}
+import std.time.duration
+import std.concurrency.nvchan.{Chan, ChanPair}
+
+fn client_config() -> ClientConfig =>
+    ClientConfig.new("localhost").verification(VerificationMode.CustomRoots(fixture_cert()))
+
+fn server_config() -> ServerConfig => ServerConfig.new(fixture_cert(), fixture_key())
+
+fn filled(size int, value u8) -> []u8 {
+    mut data []u8 = []u8.new()
+    data.resize(size, value)
+    data
+}
+
+type DrainResult value { got int, wrong int }
+
+// Read until `total` plaintext bytes arrive. `wrong` counts bytes that are
+// not `value`; a short read reports the bytes that did arrive.
+fn drain(mut peer TlsStream, total int, value u8) Net -> DrainResult {
+    mut got = 0
+    mut wrong = 0
+    mut buf []u8 = filled(64 * 1024, 0 as u8)
+    mut running = true
+    while running {
+        match peer.read(buf) {
+            Ok(0) => { running = false }
+            Ok(n) => {
+                for i in 0..n {
+                    if buf[i] != value { wrong += 1 }
+                }
+                got += n
+            }
+            Err(_) => { running = false }
+        }
+        if got >= total { running = false }
+    }
+    DrainResult { got, wrong }
+}
+
+// The peer reads without pause and checks every byte.
+fn reading_peer(ports ChanPair[u16], total int, received ChanPair[DrainResult], done ChanPair[int]) Net {
+    consume listener = TcpListener.bind(SocketAddr.loopback(0))!!
+    ro _sent = ports.tx.send(listener.local_port() as u16)
+    consume tcp = listener.accept()!!
+    listener.close()
+    consume peer = must_tls(TlsStream.accept(tcp, server_config()))
+    ro _r = received.tx.send(drain(peer, total, 7 as u8))
+    ro _d = done.rx.recv()
+    peer.abort()
+}
+
+test "write_all_idle: a slow but progressing socket write outlasts the idle bound" {
+    with Net = real_net() {
+        ro total = 2 * 1024 * 1024
+        ro idle_millis = 200
+        ro ports = Chan[u16].new(1)
+        ro received = Chan[DrainResult].new(1)
+        ro done = Chan[int].new(1)
+        supervised {
+            spawn { reading_peer(ports, total, received, done) }
+            spawn {
+                ro port = ports.rx.recv() ?? (0 as u16)
+                consume tcp = TcpStream.connect(SocketAddr.loopback(port as int))!!
+                consume stream = must_tls(TlsStream.connect(tcp, client_config()))
+                mut armed = AtomicBool.new(false)
+                mut completions = AtomicInt.new(0)
+                with Net = effect Net {
+                    write(transport TcpStream, data []u8) -> Result[int, NetError] {
+                        with Net = real_net() {
+                            ro result = Net.write(transport, data)
+                            match result {
+                                Ok(_) => {
+                                    if armed.load() {
+                                        // The first writes spend 50 ms inside their budget.
+                                        ro k = completions.fetch_add(1)
+                                        if k < 7 { 50.to_millis().sleep() }
+                                    }
+                                }
+                                Err(_) => {}
+                            }
+                            result
+                        }
+                    }
+                    close_stream(transport TcpStream) -> () {
+                        with Net = real_net() { Net.close_stream(transport) }
+                    }
+                } {
+                    ro data = filled(total, 7 as u8)
+                    ro started = Monotonic.now()
+                    armed.store(true)
+                    match stream.write_all_idle(data, idle_millis.to_millis()) {
+                        Ok(_) => {}
+                        Err(e) => panic("write_all_idle failed: ${e.to_str()}")
+                    }
+                    ro elapsed = Monotonic.now().elapsed_since(started).millis()
+                    armed.store(false)
+                    stream.abort()
+                    ro _d = done.tx.send(1)
+                    ro got = received.rx.recv() ?? DrainResult { got: -1, wrong: -1 }
+                    // More writes completed than were slowed, each inside its budget.
+                    assert(completions.load() > 7)
+                    // Together they took longer than one budget allows.
+                    assert(elapsed > idle_millis)
+                    assert(got.got == total && got.wrong == 0)
+                }
+            }
+        }
+    }
+}
+
+// The peer keeps the connection and never reads until the writer is done.
+// Reports the plaintext bytes it decrypted, or -1 for a clean TLS EOF.
+fn stalled_peer(ports ChanPair[u16], release ChanPair[int], report ChanPair[int]) Net {
+    consume listener = TcpListener.bind(SocketAddr.loopback(0))!!
+    ro _sent = ports.tx.send(listener.local_port() as u16)
+    consume tcp = listener.accept()!!
+    listener.close()
+    consume peer = must_tls(TlsStream.accept(tcp, server_config()))
+    ro _d = release.rx.recv()
+    mut got = 0
+    mut buf []u8 = filled(64 * 1024, 0 as u8)
+    mut clean_eof = false
+    mut running = true
+    while running {
+        match peer.read(buf) {
+            Ok(0) => { clean_eof = true; running = false }
+            Ok(n) => { got += n }
+            Err(_) => { running = false }
+        }
+        if got >= 64 * 1024 * 1024 { running = false }
+    }
+    peer.abort()
+    if clean_eof {
+        ro _r = report.tx.send(-1)
+    } else {
+        ro _r = report.tx.send(got)
+    }
+}
+
+// 64 MiB exceeds loopback send buffering: the write stalls with the peer silent.
+fn write_until_stalled(mut stream TlsStream, idle Duration) Net Time Fail[TimeoutError] -> Result[(), TlsError] {
+    ro chunk = filled(64 * 1024, 7 as u8)
+    mut failed = false
+    mut error = TlsError.Internal("unset")
+    for i in 0..1024 {
+        if failed == false {
+            match stream.write_all_idle(chunk, idle) {
+                Ok(_) => {}
+                Err(e) => { failed = true; error = e }
+            }
+        }
+    }
+    if failed { Err(error) } else { Ok(()) }
+}
+
+fn refused(e TlsError) {
+    match e {
+        Internal(_) => {}
+        _ => panic("a broken stream must refuse with Internal, got ${e.to_str()}")
+    }
+}
+
+test "write_all_idle: a silent peer times the write out and nothing is written after it" {
+    with Net = real_net() {
+        ro ports = Chan[u16].new(1)
+        ro release = Chan[int].new(1)
+        ro report = Chan[int].new(1)
+        supervised {
+            spawn { stalled_peer(ports, release, report) }
+            spawn {
+                ro port = ports.rx.recv() ?? (0 as u16)
+                consume tcp = TcpStream.connect(SocketAddr.loopback(port as int))!!
+                consume stream = must_tls(TlsStream.connect(tcp, client_config()))
+                mut attempts = AtomicInt.new(0)
+                mut closes = AtomicInt.new(0)
+                mut exits = AtomicInt.new(0)
+                with Net = effect Net {
+                    write(transport TcpStream, data []u8) -> Result[int, NetError] {
+                        ro _a = attempts.fetch_add(1)
+                        with Net = real_net() { Net.write(transport, data) }
+                    }
+                    read(transport TcpStream, mut buf []u8) -> Result[int, NetError] {
+                        with Net = real_net() { Net.read(transport, buf) }
+                    }
+                    close_stream(transport TcpStream) -> () {
+                        with Net = real_net() { Net.close_stream(transport) }
+                        ro _c = closes.fetch_add(1)
+                    }
+                } {
+                    mut timed_out = AtomicBool.new(false)
+                    ro outcome = with Fail[TimeoutError] = |_e| { timed_out.store(true); interrupt 1 } {
+                        match write_until_stalled(stream, 150.to_millis()) {
+                            Ok(_) => 0
+                            Err(e) => panic("write_all_idle returned an error instead of the deadline: ${e.to_str()}")
+                        }
+                        2
+                    }
+                    assert(timed_out.load() && outcome == 1)
+                    // From the refusal on, no socket write is attempted: not a
+                    // retry of the piece, not the rest of the buffer, not an alert.
+                    ro at_refusal = attempts.load()
+                    match stream.write_all("after timeout".bytes()) {
+                        Ok(_) => panic("a write succeeded after the idle timeout")
+                        Err(e) => refused(e)
+                    }
+                    assert(attempts.load() == at_refusal)
+                    with ResourceTrace = effect ResourceTrace {
+                        on_resource_enter(_label) -> () {}
+                        on_resource_exit(label, _o, _d, _overrun) -> () {
+                            if label == "TlsStream" { ro _e = exits.fetch_add(1) }
+                        }
+                    } {
+                        stream.close()
+                    }
+                    // Graceful close after a refusal: one session exit, one socket close.
+                    assert(exits.load() == 1 && closes.load() == 1)
+                    assert(attempts.load() == at_refusal)
+                    ro _r = release.tx.send(1)
+                    ro got = report.rx.recv() ?? -2
+                    // The peer decrypted what was written before the refusal and
+                    // met a socket end without close_notify.
+                    assert(got >= 0)
+                }
+            }
+        }
+    }
+}
+
+// The runtime's contract, established without TLS: a raw stalled socket write
+// cancelled by a token. D442 routes: 1 = Oracle 0.1.16 style, NetError.Cancelled
+// returned in band; 2 = unwound with CancelError at the consume scope's exit.
+type WriteProbe consume { priv consume tcp TcpStream }
+fn WriteProbe.new(consume transport TcpStream) -> WriteProbe { return WriteProbe { tcp: transport } }
+fn WriteProbe consume @close() Net { @tcp.close() }
+fn WriteProbe consume @cleanup(_outcome ScopeOutcome) Net { @close() }
+
+fn raw_cancelled_write_class() Net Time -> int {
+    ro ports = Chan[u16].new(1)
+    ro release = Chan[int].new(1)
+    ro observations = Chan[int].new(1)
+    supervised {
+        spawn {
+            consume listener = TcpListener.bind(SocketAddr.loopback(0))!!
+            ro _sent = ports.tx.send(listener.local_port() as u16)
+            consume peer = listener.accept()!!
+            listener.close()
+            ro _done = release.rx.recv()
+            peer.close()
+        }
+        spawn {
+            mut returned = AtomicInt.new(0)
+            mut unwound = AtomicInt.new(0)
+            ro port = ports.rx.recv() ?? (0 as u16)
+            consume tcp = TcpStream.connect(SocketAddr.loopback(port as int))!!
+            with ResourceTrace = effect ResourceTrace {
+                on_resource_enter(_label) -> () {}
+                on_resource_exit(label, outcome, _duration_ms, _overrun) -> () {
+                    if label == "WriteProbe" {
+                        match outcome {
+                            Failure(err) => {
+                                if err is CancelError { ro _seen = unwound.fetch_add(1) }
+                            }
+                            _ => ()
+                        }
+                    }
+                }
+            } {
+                ro token = CancelToken.new()
+                ro _projection = supervised(cancel: token) {
+                    spawn { 80.to_millis().sleep(); token.cancel() }
+                    // The probe is owned INSIDE the cancelled scope.
+                    consume probe = WriteProbe.new(tcp) {
+                        ro chunk = filled(64 * 1024, 7 as u8)
+                        mut cls = 0
+                        for i in 0..1024 {
+                            if cls == 0 {
+                                match Net.write(probe.tcp, chunk) {
+                                    Ok(_) => {}
+                                    Err(Cancelled) => { ro _r = returned.fetch_add(1); cls = 1 }
+                                    Err(e) => panic("control write returned ${e}")
+                                }
+                            }
+                        }
+                        cls
+                    }
+                    0
+                }
+            }
+            ro _sent = release.tx.send(1)
+            if returned.load() + unwound.load() != 1 {
+                panic("control write returned=${returned.load()}, unwound=${unwound.load()}")
+            }
+            ro _observed = observations.tx.send(returned.load())
+        }
+    }
+    match observations.rx.try_recv() {
+        Some(value) => value
+        None => panic("control transport reported no outcome")
+    }
+}
+
+type IdleOutcome value {
+    timed_out bool
+    returned int
+    unwound int
+    closes int
+    exits int
+}
+
+test "write_all_idle: an external cancel follows the control transport, not the idle deadline" {
+    with Net = real_net() {
+        ro control = raw_cancelled_write_class()
+        ro ports = Chan[u16].new(1)
+        ro release = Chan[int].new(1)
+        ro report = Chan[int].new(1)
+        ro outcomes = Chan[IdleOutcome].new(1)
+        supervised {
+            spawn { stalled_peer(ports, release, report) }
+            spawn {
+                mut timed_out = AtomicBool.new(false)
+                mut returned = AtomicInt.new(0)
+                mut unwound = AtomicInt.new(0)
+                mut attempts = AtomicInt.new(0)
+                mut closes = AtomicInt.new(0)
+                mut exits = AtomicInt.new(0)
+                ro port = ports.rx.recv() ?? (0 as u16)
+                consume tcp = TcpStream.connect(SocketAddr.loopback(port as int))!!
+                with Net = effect Net {
+                    write(transport TcpStream, data []u8) -> Result[int, NetError] {
+                        ro _a = attempts.fetch_add(1)
+                        with Net = real_net() { Net.write(transport, data) }
+                    }
+                    read(transport TcpStream, mut buf []u8) -> Result[int, NetError] {
+                        with Net = real_net() { Net.read(transport, buf) }
+                    }
+                    close_stream(transport TcpStream) -> () {
+                        with Net = real_net() { Net.close_stream(transport) }
+                        ro _c = closes.fetch_add(1)
+                    }
+                } {
+                    with ResourceTrace = effect ResourceTrace {
+                        on_resource_enter(_label) -> () {}
+                        on_resource_exit(label, outcome, _d, _overrun) -> () {
+                            if label == "TlsStream" {
+                                ro _exit = exits.fetch_add(1)
+                                match outcome {
+                                    Failure(err) => {
+                                        if err is CancelError { ro _u = unwound.fetch_add(1) }
+                                    }
+                                    _ => ()
+                                }
+                            }
+                        }
+                    } {
+                        ro token = CancelToken.new()
+                        ro _projection = with Fail[TimeoutError] = |_e| { timed_out.store(true); interrupt 0 } {
+                            // The stream is owned INSIDE the cancelled scope.
+                            supervised(cancel: token) {
+                                consume stream = must_tls(TlsStream.connect(tcp, client_config()))
+                                spawn { 80.to_millis().sleep(); token.cancel() }
+                                match write_until_stalled(stream, 30.to_seconds()) {
+                                    Ok(_) => panic("the stalled write completed")
+                                    Err(Net(Cancelled)) => { ro _r = returned.fetch_add(1) }
+                                    Err(e) => panic("external cancel produced another error: ${e.to_str()}")
+                                }
+                                // Came back in band: the stream is still owned and broken.
+                                ro at_cancel = attempts.load()
+                                match stream.write_all("after cancel".bytes()) {
+                                    Ok(_) => panic("a write succeeded after the cancel")
+                                    Err(e) => refused(e)
+                                }
+                                assert(attempts.load() == at_cancel)
+                                stream.abort()
+                                0
+                            }
+                            0
+                        }
+                    }
+                }
+                ro outcome = IdleOutcome { timed_out: timed_out.load(), returned: returned.load(),
+                    unwound: unwound.load(), closes: closes.load(), exits: exits.load() }
+                ro _sent = outcomes.tx.send(outcome)
+                ro _r = release.tx.send(1)
+            }
+        }
+        ro observation = match outcomes.rx.try_recv() {
+            Some(value) => value
+            None => panic("TLS writer reported no outcome")
+        }
+        // Checked by the parent after both fibers joined. D442 routes: Oracle
+        // 0.1.16 returns NetError.Cancelled in band and an explicit abort
+        // reports no session exit (exits == 0); a D442 runtime unwinds with
+        // CancelError and the consume scope exit reports exactly one.
+        assert(observation.timed_out == false)
+        assert(observation.returned + observation.unwound == 1)
+        assert(observation.returned == control)
+        assert(observation.closes == 1)
+        assert(observation.exits == observation.unwound)
+    }
+}
+
+test "write_all_idle: halves split from a refused stream refuse to read, write and finish" {
+    with Net = real_net() {
+        ro ports = Chan[u16].new(1)
+        ro release = Chan[int].new(1)
+        ro report = Chan[int].new(1)
+        supervised {
+            spawn { stalled_peer(ports, release, report) }
+            spawn {
+                ro port = ports.rx.recv() ?? (0 as u16)
+                consume tcp = TcpStream.connect(SocketAddr.loopback(port as int))!!
+                consume stream = must_tls(TlsStream.connect(tcp, client_config()))
+                mut attempts = AtomicInt.new(0)
+                with Net = effect Net {
+                    write(transport TcpStream, data []u8) -> Result[int, NetError] {
+                        ro _a = attempts.fetch_add(1)
+                        with Net = real_net() { Net.write(transport, data) }
+                    }
+                    read(transport TcpStream, mut buf []u8) -> Result[int, NetError] {
+                        with Net = real_net() { Net.read(transport, buf) }
+                    }
+                    shutdown(transport TcpStream) -> Result[(), NetError] {
+                        with Net = real_net() { Net.shutdown(transport) }
+                    }
+                    close_stream(transport TcpStream) -> () {
+                        with Net = real_net() { Net.close_stream(transport) }
+                    }
+                } {
+                    ro outcome = with Fail[TimeoutError] = |_e| { interrupt 1 } {
+                        match write_until_stalled(stream, 150.to_millis()) {
+                            Ok(_) => 0
+                            Err(e) => panic("write_all_idle returned an error instead of the deadline: ${e.to_str()}")
+                        }
+                        2
+                    }
+                    assert(outcome == 1)
+                    ro at_refusal = attempts.load()
+                    consume (reader, writer) = stream.into_split()
+                    ro owners = reader.shared.owners
+                    assert(owners.load() == 2)
+                    // Each call consumes its half; the outcomes are checked after.
+                    ro read_result = reader.read_bytes(1)
+                    ro write_result = writer.write_all("x".bytes())
+                    ro finish_result = writer.finish()
+                    reader.close()
+                    match read_result {
+                        Ok(_) => panic("the reader returned data from a broken stream")
+                        Err(e) => refused(e)
+                    }
+                    match write_result {
+                        Ok(_) => panic("a half wrote to a broken stream")
+                        Err(e) => refused(e)
+                    }
+                    match finish_result {
+                        Ok(_) => panic("a half finished a broken stream")
+                        Err(e) => refused(e)
+                    }
+                    // No socket write was attempted by any of the three.
+                    assert(attempts.load() == at_refusal)
+                    assert(owners.load() == 0)
+                    assert(attempts.load() == at_refusal)
+                }
+                ro _r = release.tx.send(1)
+            }
+        }
+    }
+}

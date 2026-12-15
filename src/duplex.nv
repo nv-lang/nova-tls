@@ -49,7 +49,13 @@ fn TlsWriteHalf.new(consume transport TcpStream, shared SplitSession, scratch []
 /// Transfer the two independent owners to separate fibers with spawn consume.
 /// A reader can send protocol records, so both owners need a transport share.
 export fn TlsStream consume @into_split() -> (TlsReadHalf, TlsWriteHalf) {
+    // A stream broken by a refused write_all_idle piece keeps ciphertext that
+    // must not go out. Drop it before either half can flush it, and hand the
+    // breakage to the shared state: both halves refuse from here on.
+    ro was_broken = @broken.load()
+    if was_broken { discard_out(@session, @scratch) }
     ro shared = SplitSession.new(@session)
+    if was_broken { shared.broken.store(true) }
     consume outbound = @tcp.share()
     return split_owners(TlsReadHalf.new(@tcp, shared, @scratch),
                         TlsWriteHalf.new(outbound, shared, []u8.new()))
@@ -168,6 +174,8 @@ fn split_decrypt(shared SplitSession, mut buf []u8) -> Result[PlainStep, TlsErro
 }
 
 fn TlsReadHalf mut @read_step(mut buf []u8) Net -> Result[int, TlsError] {
+    // An interrupted output ends the connection for the reader as well.
+    if @shared.broken.load() { return Err(TlsError.Internal("TLS output interrupted")) }
     if @eof || buf.len() == 0 { return Ok(0) }
     while true {
         ro step = match split_decrypt(@shared, buf) {

@@ -25,6 +25,7 @@ module tls
 
 import std.io.{IoError}
 import std.net.{Net, TcpStream}
+import std.time.duration.{Monotonic, Duration}
 
 // Размер порций ciphertext: вход из сокета и выгрузка из сессии.
 //
@@ -76,6 +77,11 @@ export type TlsStream consume {
     // сервер, 0 роста) — утечка была НЕ нативной, а GC-мусором от layer'а
     // выше; переиспользование буфера убирает источник этого мусора.
     priv mut scratch []u8
+    // Set while a write_all_idle piece is on the wire. The piece was cut out
+    // of the session before its write, so after a refusal nothing may go out:
+    // not the rest of the buffer, not a later record, not an alert. An atom:
+    // the stream may be driven from a detached fiber (D446).
+    priv mut broken AtomicBool
 }
 
 // Package-private фабрика (connect/accept зовут её прямо в Ok(...)-пейлоаде,
@@ -83,7 +89,19 @@ export type TlsStream consume {
 // `scratch` — ТОТ ЖЕ буфер, что уже использовал `pump_handshake` (переносится
 // в стрим для переиспользования последующими `@read`/`@write`/`@flush`).
 fn TlsStream.new(consume stream TcpStream, session CTlsHandle, scratch []u8) -> TlsStream =>
-    { tcp: stream, session, scratch }
+    { tcp: stream, session, scratch, broken: AtomicBool.new(false) }
+
+// Drop the session's queued ciphertext without writing it. Bounded: a shim
+// that returns nothing for pending output ends the loop.
+fn discard_out(session CTlsHandle, mut scratch []u8) {
+    mut pending = tls_pending_out_len(session)
+    while pending > 0 {
+        ro want = if pending > TLS_CHUNK { TLS_CHUNK } else { pending }
+        scratch.resize(want, 0 as u8)
+        ro n = unsafe { tls_write_tls(session, scratch.ptr(), scratch.len()) }
+        if n <= 0 { pending = 0 } else { pending = tls_pending_out_len(session) }
+    }
+}
 
 // ─── Ошибки шима ──────────────────────────────────────────────────────────────
 
@@ -254,6 +272,8 @@ fn write_step(mut tcp TcpStream, session CTlsHandle, data []u8, mut scratch []u8
 /// — `@read_bytes`/`@read_text` (`TlsError`).
 #stable(since = "0.1")
 export fn TlsStream mut @read(mut buf []u8) Net -> Result[int, IoError] {
+    // read_step flushes engine output; none may follow a refused piece.
+    if @broken.load() { return Err(TlsError.Internal("TLS output interrupted").to_io_error("read")) }
     match read_step(@tcp, @session, buf, @scratch) {
         Ok(n)  => Ok(n)
         Err(e) => Err(e.to_io_error("read"))
@@ -264,6 +284,7 @@ export fn TlsStream mut @read(mut buf []u8) Net -> Result[int, IoError] {
 /// **`io.Write` conformance** — см. `@read`.
 #stable(since = "0.1")
 export fn TlsStream mut @write(data []u8) Net -> Result[int, IoError] {
+    if @broken.load() { return Err(TlsError.Internal("TLS output interrupted").to_io_error("write")) }
     match write_step(@tcp, @session, data, @scratch) {
         Ok(n)  => Ok(n)
         Err(e) => Err(e.to_io_error("write"))
@@ -274,6 +295,7 @@ export fn TlsStream mut @write(data []u8) Net -> Result[int, IoError] {
 /// `@write` сливает сразу же).
 #stable(since = "0.1")
 export fn TlsStream mut @flush() Net -> Result[(), IoError] {
+    if @broken.load() { return Err(TlsError.Internal("TLS output interrupted").to_io_error("flush")) }
     match flush_out(@tcp, @session, @scratch) {
         Ok(_)  => Ok(())
         Err(e) => Err(e.to_io_error("flush"))
@@ -285,6 +307,7 @@ export fn TlsStream mut @flush() Net -> Result[(), IoError] {
 /// Записать ВЕСЬ буфер (цикл по частичным записям).
 #stable(since = "0.1")
 export fn TlsStream mut @write_all(data []u8) Net -> Result[(), TlsError] {
+    if @broken.load() { return Err(TlsError.Internal("TLS output interrupted")) }
     mut off = 0
     while off < data.len() {
         ro n = match write_step(@tcp, @session, data[off..data.len()], @scratch) {
@@ -297,9 +320,59 @@ export fn TlsStream mut @write_all(data []u8) Net -> Result[(), TlsError] {
     Ok(())
 }
 
+// Flush the whole outgoing ciphertext with an idle deadline per piece. The
+// budget starts right before each piece's socket write and is renewed only
+// by that write reporting completion. A piece is cut out of the session's
+// buffer BEFORE its write and the stream is marked broken around it, so a
+// piece that did not report completion is never handed to the socket again.
+fn flush_out_idle(mut tcp TcpStream, session CTlsHandle, mut scratch []u8, idle Duration) Net Time Fail[TimeoutError] -> Result[(), TlsError] {
+    mut pending = tls_pending_out_len(session)
+    while pending > 0 {
+        ro want = if pending > TLS_CHUNK { TLS_CHUNK } else { pending }
+        scratch.resize(want, 0 as u8)
+        ro n = unsafe { tls_write_tls(session, scratch.ptr(), scratch.len()) }
+        if n < 0 { return Err(shim_error(session, "write_tls")) }
+        if n == 0 { return Err(TlsError.Internal("write_tls returned no piece for pending output")) }
+        match supervised(deadline: Monotonic.now() + idle) { tcp.write_all(scratch[0..n]) } {
+            Ok(_)  => {}
+            Err(e) => { return Err(TlsError.Net(e)) }
+        }
+        pending = tls_pending_out_len(session)
+    }
+    Ok(())
+}
+
+/// Write the whole buffer, giving each ciphertext piece a budget of `idle`.
+/// The budget starts right before the piece's socket write; only a completed
+/// socket write starts the budget of the next piece. Encryption and waiting
+/// for the caller's data are not part of it: pass one finished buffer per
+/// call. Expiry raises `Fail[TimeoutError]`; an external cancellation is not
+/// converted into it. The bound does not prove delivery to the peer.
+/// After a refusal, an error or a cancellation the stream stays broken:
+/// later writes fail with `TlsError.Internal`, `close()` sends no alert,
+/// and `abort()` releases it.
+export fn TlsStream mut @write_all_idle(data []u8, idle Duration) Net Time Fail[TimeoutError] -> Result[(), TlsError] {
+    if @broken.load() { return Err(TlsError.Internal("TLS output interrupted")) }
+    mut off = 0
+    while off < data.len() {
+        ro rest = data[off..data.len()]
+        ro n = unsafe { tls_write_plain(@session, rest.ptr(), rest.len()) }
+        if n < 0 { return Err(shim_error(@session, "write_plain")) }
+        if n <= 0 { return Err(TlsError.Internal("write accepted 0 bytes")) }
+        @broken.store(true)
+        match flush_out_idle(@tcp, @session, @scratch, idle) {
+            Ok(_)  => { @broken.store(false) }
+            Err(e) => { return Err(e) }
+        }
+        off = off + n
+    }
+    Ok(())
+}
+
 /// Прочитать до `max` байт как owned `[]u8` (пусто = чистый TLS-EOF).
 #stable(since = "0.1")
 export fn TlsStream mut @read_bytes(max int) Net -> Result[[]u8, TlsError] {
+    if @broken.load() { return Err(TlsError.Internal("TLS output interrupted")) }
     mut buf []u8 = []u8.new()
     buf.resize(max, 0 as u8)
     match read_step(@tcp, @session, buf, @scratch) {
@@ -380,8 +453,12 @@ export fn TlsStream consume @close() Net { graceful_close(@) }
 
 fn graceful_close(consume stream TlsStream) Net {
     consume stream {
-        tls_send_close_notify(stream.session)
-        ro _sent = flush_out(stream.tcp, stream.session, stream.scratch).ok()
+        // After a refused write_all_idle piece no alert is queued and no
+        // leftover ciphertext is flushed.
+        if !stream.broken.load() {
+            tls_send_close_notify(stream.session)
+            ro _sent = flush_out(stream.tcp, stream.session, stream.scratch).ok()
+        }
         // The scope's non-parking cleanup aborts on success and on unwind.
     }
 }

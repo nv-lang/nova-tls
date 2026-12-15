@@ -80,6 +80,30 @@ The reader implements `read` and `read_bytes`. The writer implements `write`,
 
 See [the loopback tests](src/duplex_test.nv) for both closing orders and cancellation.
 
+## Write idle bound
+
+`TlsStream.write_all_idle(data, idle Duration) Net Time Fail[TimeoutError] -> Result[(), TlsError]`
+writes one finished buffer and gives every ciphertext piece a budget of `idle`.
+The budget starts right before the piece's socket write; only a socket write
+that reports completion starts the budget of the next piece. Encryption and
+waiting for the caller's next buffer are not part of the bound, so pass a
+buffer per call instead of holding the stream across producer pauses. The
+ordinary `write`, `write_all` and `flush` are unchanged.
+
+- The bound proves progress of the local socket write, not delivery to the peer.
+- Expiry raises `Fail[TimeoutError]`. An external cancellation keeps its own
+  route, as for any `Net` call; it is never reported as the deadline.
+- A piece that did not report completion is never written again. From that
+  moment the stream is broken: `write`, `write_all`, `flush`, `read` and
+  `read_bytes` return `TlsError.Internal`, `close()` sends no `close_notify`
+  and flushes nothing, `abort()` releases it. `into_split` drops the queued
+  ciphertext and both halves refuse the same way.
+- The peer sees a socket end without `close_notify`, that is a truncated
+  connection on its side.
+
+See [the loopback tests](src/write_idle_test.nv) for a progressing slow write,
+a silent peer, an external cancellation and the split after a refusal.
+
 ### Changes and boundaries in 0.3.3
 
 - Added `TlsStream.accept_until`, `TlsStream.into_split`, `TlsReadHalf` and
