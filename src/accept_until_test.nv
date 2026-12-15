@@ -27,8 +27,8 @@ test "accept_until: stalled ClientHello times out with one session exit and one 
                             with Net = real_net() { Net.read(transport, buf) }
                         }
                         close_stream(transport TcpStream) -> () {
-                            ro _previous = closes.fetch_add(1)
                             with Net = real_net() { Net.close_stream(transport) }
+                            ro _previous = closes.fetch_add(1)
                         }
                     } {
                         mut timed_out = AtomicBool.new(false)
@@ -81,4 +81,121 @@ test "accept_until: transport errors survive handshake cleanup" {
         }
     }
     assert(closes.load() == 1)
+}
+
+test "session survives handshake deadline and close timer cannot release twice" {
+    with Net = real_net() {
+        ro ports = Chan[u16].new(1)
+        supervised {
+            spawn {
+                consume lst = TcpListener.bind(SocketAddr.loopback(0))!!
+                ro _sent = ports.tx.send(lst.local_port() as u16)
+                consume tcp = lst.accept()!!
+                lst.close()
+                consume peer = must_tls(TlsStream.accept_until(tcp, ServerConfig.new(fixture_cert(), fixture_key()), Monotonic.now() + 500.to_millis()))
+                650.to_millis().sleep()
+                peer.write_all("ping".bytes())!!
+                assert(peer.read_text(64)!! == "pong")
+                mut closes = AtomicInt.new(0)
+                mut exits = AtomicInt.new(0)
+                with ResourceTrace = effect ResourceTrace {
+                    on_resource_enter(_label) -> () {}
+                    on_resource_exit(label, _o, _d, _over) -> () {
+                        if label == "TlsStream" { ro _ex = exits.fetch_add(1) }
+                    }
+                } {
+                    with Net = effect Net {
+                        write(t TcpStream, data []u8) -> Result[int, NetError] {
+                            with Net = real_net() { Net.write(t, data) }
+                        }
+                        close_stream(t TcpStream) -> () {
+                            with Net = real_net() { Net.close_stream(t) }
+                            ro _c = closes.fetch_add(1)
+                        }
+                    } {
+                        ro ok = with Fail[TimeoutError] = |_e| { interrupt 0 } {
+                            supervised(deadline: Monotonic.now() + 200.to_millis()) { peer.close() }
+                            1
+                        }
+                        assert(ok == 1)
+                        assert(closes.load() == 1 && exits.load() == 1)
+                        350.to_millis().sleep()
+                        assert(closes.load() == 1 && exits.load() == 1)
+                    }
+                }
+            }
+            spawn {
+                ro port = ports.rx.recv() ?? (0 as u16)
+                consume tcp = TcpStream.connect(SocketAddr.loopback(port as int))!!
+                consume stream = must_tls(TlsStream.connect(tcp, ClientConfig.new("localhost").verification(VerificationMode.CustomRoots(fixture_cert()))))
+                assert(stream.read_text(64)!! == "ping")
+                stream.write_all("pong".bytes())!!
+                assert(stream.read_bytes(64)!!.len() == 0)
+                stream.abort()
+            }
+        }
+    }
+}
+
+test "blocked server flight consumes original deadline" {
+    with Net = real_net() {
+        ro ports = Chan[u16].new(1)
+        supervised {
+            spawn {
+                consume lst = TcpListener.bind(SocketAddr.loopback(0))!!
+                ro _sent = ports.tx.send(lst.local_port() as u16)
+                consume tcp = lst.accept()!!
+                lst.close()
+                mut writes = AtomicInt.new(0)
+                mut closes = AtomicInt.new(0)
+                mut exits = AtomicInt.new(0)
+                with ResourceTrace = effect ResourceTrace {
+                    on_resource_enter(_label) -> () {}
+                    on_resource_exit(label, _o, _d, _over) -> () {
+                        if label == "NativeTlsSession" { ro _ex = exits.fetch_add(1) }
+                    }
+                } {
+                    with Net = effect Net {
+                        read(t TcpStream, mut buf []u8) -> Result[int, NetError] {
+                            with Net = real_net() { Net.read(t, buf) }
+                        }
+                        // A real read parks the write until the handshake deadline.
+                        // The client is waiting for this same server flight.
+                        write(t TcpStream, _data []u8) -> Result[int, NetError] {
+                            ro _w = writes.fetch_add(1)
+                            mut buf []u8 = []u8.new()
+                            buf.resize(1, 0 as u8)
+                            with Net = real_net() { Net.read(t, buf) }
+                        }
+                        close_stream(t TcpStream) -> () {
+                            with Net = real_net() { Net.close_stream(t) }
+                            ro _c = closes.fetch_add(1)
+                        }
+                    } {
+                        ro end = Monotonic.now() + 500.to_millis()
+                        300.to_millis().sleep()
+                        ro start = Timestamp.now().unix_millis()
+                        ro expired = with Fail[TimeoutError] = |_e| { interrupt 1 } {
+                            match TlsStream.accept_until(tcp, ServerConfig.new(fixture_cert(), fixture_key()), end) {
+                                Ok(consume unexpected) => { unexpected.abort(); panic("no flight sent") }
+                                Err(e) => panic("expected TimeoutError, got ${e}")
+                            }
+                            0
+                        }
+                        ro elapsed = Timestamp.now().unix_millis() - start
+                        assert(expired == 1 && elapsed >= 80 && elapsed < 400)
+                        assert(writes.load() == 1 && closes.load() == 1 && exits.load() == 1)
+                    }
+                }
+            }
+            spawn {
+                ro port = ports.rx.recv() ?? (0 as u16)
+                consume tcp = TcpStream.connect(SocketAddr.loopback(port as int))!!
+                match TlsStream.connect(tcp, ClientConfig.new("localhost").verification(VerificationMode.CustomRoots(fixture_cert()))) {
+                    Ok(consume unexpected) => { unexpected.abort(); panic("server flight blocked") }
+                    Err(_) => {}
+                }
+            }
+        }
+    }
 }

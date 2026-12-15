@@ -147,10 +147,86 @@ test "controlled TLS handshake, read and write cancellation and deadline" {
     }
 }
 
+// Establish the runtime's contract independently of TLS. The peer stays open
+// until the caller has joined, so a normal read or EOF cannot satisfy the test.
+type ReadProbe consume { priv consume tcp TcpStream }
+fn ReadProbe.new(consume transport TcpStream) -> ReadProbe { return ReadProbe { tcp: transport } }
+fn ReadProbe consume @close() Net { @tcp.close() }
+fn ReadProbe consume @cleanup(_outcome ScopeOutcome) Net { @close() }
+
+fn observe_read(consume tcp TcpStream, mut returned AtomicInt) Net {
+    consume probe = ReadProbe.new(tcp) {
+        mut buf []u8 = []u8.new()
+        buf.resize(1, 0 as u8)
+        match Net.read(probe.tcp, buf) {
+            Err(Cancelled) => { ro _seen = returned.fetch_add(1) }
+            _ => panic("expected a cancelled loopback read")
+        }
+    }
+}
+
+fn raw_cancel_returns(deadline bool) Net Time -> int {
+    ro ports = Chan[u16].new(1)
+    ro release = Chan[int].new(1)
+    ro observations = Chan[int].new(1)
+    supervised {
+        spawn {
+            consume listener = TcpListener.bind(SocketAddr.loopback(0))!!
+            ro _sent = ports.tx.send(listener.local_port() as u16)
+            consume peer = listener.accept()!!
+            listener.close()
+            ro _done = release.rx.recv()
+            peer.close()
+        }
+        spawn {
+            mut returned = AtomicInt.new(0)
+            mut unwound = AtomicInt.new(0)
+            mut exits = AtomicInt.new(0)
+            ro port = ports.rx.recv() ?? (0 as u16)
+            consume tcp = TcpStream.connect(SocketAddr.loopback(port as int))!!
+            with ResourceTrace = effect ResourceTrace {
+                on_resource_enter(_label) -> () {}
+                on_resource_exit(label, outcome, _duration_ms, _overrun) -> () {
+                    if label == "ReadProbe" {
+                        ro _exit = exits.fetch_add(1)
+                        match outcome {
+                            Failure(err) => {
+                                if err is CancelError { ro _seen = unwound.fetch_add(1) }
+                            }
+                            _ => ()
+                        }
+                    }
+                }
+            } {
+                if deadline {
+                    ro _projection = with Fail[TimeoutError] = |_e| { interrupt 0 } {
+                        supervised(timeout: 60.to_millis()) {
+                            observe_read(tcp, returned)
+                        }
+                        1
+                    }
+                } else {
+                    ro token = CancelToken.new()
+                    supervised(cancel: token) {
+                        spawn { 60.to_millis().sleep(); token.cancel() }
+                        observe_read(tcp, returned)
+                    }
+                }
+            }
+            ro _sent = release.tx.send(1)
+            if exits.load() != 1 || returned.load() + unwound.load() != 1 {
+                panic("Net.read exits=${exits.load()}, returned=${returned.load()}, unwound=${unwound.load()}")
+            }
+            ro _observed = observations.tx.send(returned.load())
+        }
+    }
+    observations.rx.recv() ?? -1
+}
+
 // Controlled backpressured close backend: the write waits on an actual
 // libuv read from the same established loopback transport. The peer cannot
 // release it before close returns, so neither EOF nor a timer fakes success.
-fn controlled_graceful_close(deadline bool) Net Time {
+fn controlled_graceful_close(deadline bool, expected_returns int) Net Time {
     ro ports = Chan[u16].new(1)
     ro release = Chan[int].new(1)
     supervised {
@@ -169,13 +245,22 @@ fn controlled_graceful_close(deadline bool) Net Time {
             consume stream = must_tls(TlsStream.connect(tcp,
                 ClientConfig.new("localhost").verification(VerificationMode.CustomRoots(fixture_cert()))))
             mut cancelled = AtomicInt.new(0)
+            mut unwound = AtomicInt.new(0)
             mut closes = AtomicInt.new(0)
             mut exits = AtomicInt.new(0)
             ro started = Timestamp.now().unix_millis()
             with ResourceTrace = effect ResourceTrace {
                 on_resource_enter(_label) -> () { }
-                on_resource_exit(label, _outcome, _duration_ms, _overrun) -> () {
-                    if label == "TlsStream" { ro _previous = exits.fetch_add(1) }
+                on_resource_exit(label, outcome, _duration_ms, _overrun) -> () {
+                    if label == "TlsStream" {
+                        ro _previous = exits.fetch_add(1)
+                        match outcome {
+                            Failure(err) => {
+                                if err is CancelError { ro _seen = unwound.fetch_add(1) }
+                            }
+                            _ => ()
+                        }
+                    }
                 }
             } {
                 with Net = effect Net {
@@ -197,8 +282,8 @@ fn controlled_graceful_close(deadline bool) Net Time {
                         }
                     }
                     close_stream(transport TcpStream) -> () {
-                        ro _previous = closes.fetch_add(1)
                         with Net = real_net() { Net.close_stream(transport) }
+                        ro _previous = closes.fetch_add(1)
                     }
                 } {
                     if deadline {
@@ -216,7 +301,10 @@ fn controlled_graceful_close(deadline bool) Net Time {
                 }
             }
             ro _release_sent = release.tx.send(1)
-            assert(cancelled.load() == 1 && closes.load() == 1 && exits.load() == 1)
+            // 0.1.16 returns NetError.Cancelled. D442 unwinds with CancelError.
+            assert(cancelled.load() == expected_returns)
+            assert(unwound.load() == 1 - expected_returns)
+            assert(closes.load() == 1 && exits.load() == 1)
             ro elapsed = Timestamp.now().unix_millis() - started
             assert(elapsed >= 40 && elapsed < 1500)
         }
@@ -225,9 +313,12 @@ fn controlled_graceful_close(deadline bool) Net Time {
 
 test "backpressured graceful close cancellation and deadline discharge exactly once" {
     with Net = real_net() {
+        ro on_cancel = raw_cancel_returns(false)
+        ro on_timeout = raw_cancel_returns(true)
+        assert(on_cancel == on_timeout)
         for i in 0..5 {
-            controlled_graceful_close(false)
-            controlled_graceful_close(true)
+            controlled_graceful_close(false, on_cancel)
+            controlled_graceful_close(true, on_timeout)
         }
     }
 }
