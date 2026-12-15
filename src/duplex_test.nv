@@ -1,0 +1,291 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+module tls
+
+import std.net.{Net, NetError, TcpListener, TcpStream, SocketAddr, real_net}
+import std.time.duration
+import std.concurrency.nvchan.{Chan, ChanTx, ChanRx}
+
+test "TLS duplex: a parked reader permits writes and survives writer close" {
+    with Net = real_net() {
+        ro ports = Chan[u16].new(1)
+        supervised {
+            spawn {
+                consume lst = TcpListener.bind(SocketAddr.loopback(0))!!
+                ro _sent = ports.tx.send(lst.local_port() as u16)
+                consume tcp = lst.accept()!!
+                lst.close()
+                consume peer = must_tls(TlsStream.accept_until(tcp, ServerConfig.new(fixture_cert(), fixture_key()), Monotonic.now() + 5.to_seconds()))
+                assert(peer.read_text(64)!! == "ping")
+                assert(peer.read_bytes(64)!!.len() == 0)
+                peer.write_all("pong".bytes())!!
+                peer.close()
+            }
+            spawn {
+                ro port = (ports.rx.recv() ?? (0 as u16)) as int
+                consume tcp = TcpStream.connect(SocketAddr.loopback(port))!!
+                ro cfg = ClientConfig.new("localhost").verification(VerificationMode.CustomRoots(fixture_cert()))
+                consume stream = must_tls(TlsStream.connect(tcp, cfg))
+                consume (reader, writer) = stream.into_split()
+                ro reading = Chan[int].new(1)
+                ro written = Chan[int].new(1)
+                supervised {
+                    spawn consume reader {
+                        with Net = parked_read(reading.tx, written.rx) {
+                            ro reply = reader.read_bytes(64)!!
+                            assert((reply.to_str() ?? "") == "pong")
+                            assert(reader.read_bytes(64)!!.len() == 0)
+                            assert(reader.read_bytes(64)!!.len() == 0)
+                        }
+                        reader.close()
+                    }
+                    spawn consume writer {
+                        ro _ready = reading.rx.recv()
+                        writer.write_all("ping".bytes())!!
+                        writer.close()
+                        ro _sent = written.tx.send(1)
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn parked_read(reading ChanTx[int], written ChanRx[int]) -> Effect[Net] {
+    mut entered = AtomicBool.new(false)
+    return effect Net {
+        read(transport TcpStream, mut buf []u8) -> Result[int, NetError] {
+            // Hold the first transport read until the writer has sent its
+            // request. Holding the engine here would deadlock both fibers.
+            if !entered.swap(true) {
+                ro _sent = reading.send(1)
+                ro _ready = written.recv()
+            }
+            with Net = real_net() { Net.read(transport, buf) }
+        }
+    }
+}
+
+test "TLS duplex: reader closes first, writer streams multiple records and finishes" {
+    with Net = real_net() {
+        ro ports = Chan[u16].new(1)
+        supervised {
+            spawn {
+                consume listener = TcpListener.bind(SocketAddr.loopback(0))!!
+                ro _sent = ports.tx.send(listener.local_port() as u16)
+                consume tcp = listener.accept()!!
+                listener.close()
+                ro cfg = ServerConfig.new(fixture_cert(), fixture_key())
+                consume stream = must_tls(TlsStream.accept_until(tcp, cfg, Monotonic.now() + 5.to_seconds()))
+                consume (reader, writer) = stream.into_split()
+                stream_parts(reader, writer)
+            }
+            spawn {
+                ro port = ports.rx.recv() ?? (0 as u16)
+                consume tcp = TcpStream.connect(SocketAddr.loopback(port as int))!!
+                ro cfg = ClientConfig.new("localhost").verification(VerificationMode.CustomRoots(fixture_cert()))
+                consume peer = must_tls(TlsStream.connect(tcp, cfg))
+                peer.write_all("?".bytes())!!
+                mut received = 0
+                while true {
+                    ro part = peer.read_bytes(3072)!!
+                    if part.len() == 0 { break }
+                    for i in 0..part.len() {
+                        ro expected = if received < 131072 { 42 } else { 33 }
+                        assert(part[i] as int == expected)
+                        received += 1
+                    }
+                }
+                peer.abort()
+                assert(received == 131073)
+            }
+        }
+    }
+}
+
+test "TLS duplex: cancelled write preserves the error, cleanup sends no more records" {
+    with Net = real_net() {
+        ro ports = Chan[u16].new(1)
+        supervised {
+            spawn {
+                consume listener = TcpListener.bind(SocketAddr.loopback(0))!!
+                ro _sent = ports.tx.send(listener.local_port() as u16)
+                consume tcp = listener.accept()!!
+                listener.close()
+                ro cfg = ServerConfig.new(fixture_cert(), fixture_key())
+                consume stream = must_tls(TlsStream.accept(tcp, cfg))
+                mut writes = AtomicInt.new(0)
+                mut closes = AtomicInt.new(0)
+                with Net = effect Net {
+                    write(_tcp TcpStream, _data []u8) -> Result[int, NetError] {
+                        ro _previous = writes.fetch_add(1)
+                        Err(NetError.Cancelled)
+                    }
+                    shutdown(transport TcpStream) -> Result[(), NetError] {
+                        with Net = real_net() { Net.shutdown(transport) }
+                    }
+                    close_stream(transport TcpStream) -> () {
+                        ro _previous = closes.fetch_add(1)
+                        with Net = real_net() { Net.close_stream(transport) }
+                    }
+                } {
+                    consume (reader, writer) = stream.into_split()
+                    check_cancelled_write(reader, writer)
+                }
+                assert(writes.load() == 1)
+                assert(closes.load() == 1)
+            }
+            spawn {
+                ro port = ports.rx.recv() ?? (0 as u16)
+                consume tcp = TcpStream.connect(SocketAddr.loopback(port as int))!!
+                ro cfg = ClientConfig.new("localhost").verification(VerificationMode.CustomRoots(fixture_cert()))
+                consume peer = must_tls(TlsStream.connect(tcp, cfg))
+                ro result = peer.read_bytes(1)
+                peer.abort()
+                match result {
+                    Err(PeerMisbehaved(_)) => {}
+                    _ => panic("unannounced EOF must be truncation")
+                }
+            }
+        }
+    }
+}
+
+fn stream_parts(consume reader TlsReadHalf, consume writer TlsWriteHalf) Net {
+    mut request []u8 = []u8.new()
+    request.resize(1, 0 as u8)
+    assert(reader.read(request)!! == 1)
+    reader.close()
+    send_parts(writer)
+}
+
+fn send_parts(consume writer TlsWriteHalf) Net {
+    mut part []u8 = []u8.new()
+    part.resize(32768, 42 as u8)
+    for i in 0..4 {
+        writer.write_all(part)!!
+        writer.flush()!!
+    }
+    assert(writer.write("!".bytes())!! == 1)
+    writer.finish()!!
+}
+
+fn check_cancelled_write(consume reader TlsReadHalf, consume writer TlsWriteHalf) Net {
+    consume reader {
+        consume writer {
+            ro cancelled = match writer.write_all("first chunk".bytes()) {
+                Err(Net(Cancelled)) => true
+                _ => false
+            }
+            assert(cancelled)
+            assert(writer.write_all("next chunk".bytes()).is_err())
+        }
+    }
+}
+
+fn cancel_split_read(consume reader TlsReadHalf, consume writer TlsWriteHalf) Net Time {
+    mut timed_out = AtomicBool.new(false)
+    ro _result = with Fail[TimeoutError] = |_e| { timed_out.store(true); 0 } {
+        supervised(timeout: 80.to_millis()) {
+            ro _read = reader.read_bytes(1)
+        }
+        1
+    }
+    reader.close()
+    // A cancelled Net.read aborts the underlying socket on both Oracle
+    // versions. The writer must observe that cancellation and release its share.
+    ro sent = writer.write_all("after timeout".bytes())
+    writer.abort()
+    match sent {
+        Err(Net(Cancelled)) => {}
+        _ => panic("expected transport cancellation on the sibling writer")
+    }
+    assert(timed_out.load())
+}
+
+test "TLS duplex: a cancelled socket read propagates cancellation to the writer" {
+    with Net = real_net() {
+        ro ports = Chan[u16].new(1)
+        supervised {
+            spawn {
+                consume listener = TcpListener.bind(SocketAddr.loopback(0))!!
+                ro _sent = ports.tx.send(listener.local_port() as u16)
+                consume tcp = listener.accept()!!
+                listener.close()
+                ro cfg = ServerConfig.new(fixture_cert(), fixture_key())
+                consume stream = must_tls(TlsStream.accept(tcp, cfg))
+                consume (reader, writer) = stream.into_split()
+                cancel_split_read(reader, writer)
+            }
+            spawn {
+                ro port = ports.rx.recv() ?? (0 as u16)
+                consume tcp = TcpStream.connect(SocketAddr.loopback(port as int))!!
+                ro cfg = ClientConfig.new("localhost").verification(VerificationMode.CustomRoots(fixture_cert()))
+                consume peer = must_tls(TlsStream.connect(tcp, cfg))
+                ro reply = peer.read_bytes(64)
+                peer.abort()
+                match reply {
+                    Err(PeerMisbehaved(_)) => {}
+                    _ => panic("abort must not produce an authenticated TLS EOF")
+                }
+            }
+        }
+    }
+}
+
+fn saturate_writer(mut writer TlsWriteHalf, chunk []u8) Net {
+    for i in 0..1024 {
+        match writer.write_all(chunk) {
+            Ok(_) => {}
+            Err(Net(Cancelled)) => { return }
+            Err(e) => panic("unexpected write failure: ${e}")
+        }
+    }
+    panic("stalled peer accepted the entire response")
+}
+
+fn cancel_streaming_response(consume reader TlsReadHalf, consume writer TlsWriteHalf) Net Time {
+    ro owners = reader.shared.owners
+    assert(owners.load() == 2)
+    reader.close()
+    assert(owners.load() == 1)
+    mut chunk []u8 = []u8.new()
+    chunk.resize(65536, 7 as u8)
+    mut expired = AtomicBool.new(false)
+    ro _result = with Fail[TimeoutError] = |_e| { expired.store(true); 0 } {
+        supervised(timeout: 120.to_millis()) {
+            saturate_writer(writer, chunk)
+        }
+        1
+    }
+    writer.abort()
+    assert(owners.load() == 0)
+    assert(expired.load())
+}
+
+test "TLS duplex: deadline interrupts a backpressured server response and releases both owners" {
+    with Net = real_net() {
+        ro ports = Chan[u16].new(1)
+        ro release = Chan[int].new(1)
+        supervised {
+            spawn {
+                consume listener = TcpListener.bind(SocketAddr.loopback(0))!!
+                ro _sent = ports.tx.send(listener.local_port() as u16)
+                consume tcp = listener.accept()!!
+                listener.close()
+                ro cfg = ServerConfig.new(fixture_cert(), fixture_key())
+                consume stream = must_tls(TlsStream.accept_until(tcp, cfg, Monotonic.now() + 5.to_seconds()))
+                consume (reader, writer) = stream.into_split()
+                cancel_streaming_response(reader, writer)
+                ro _released = release.tx.send(1)
+            }
+            spawn {
+                ro port = ports.rx.recv() ?? (0 as u16)
+                consume tcp = TcpStream.connect(SocketAddr.loopback(port as int))!!
+                ro cfg = ClientConfig.new("localhost").verification(VerificationMode.CustomRoots(fixture_cert()))
+                consume peer = must_tls(TlsStream.connect(tcp, cfg))
+                ro _done = release.rx.recv()
+                peer.abort()
+            }
+        }
+    }
+}

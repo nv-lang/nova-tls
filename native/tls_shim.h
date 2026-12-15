@@ -79,6 +79,7 @@ intptr_t tls_write_tls(intptr_t h, uint8_t* out, intptr_t cap);
 /* n>0 = plaintext; 0 = пока нет данных; -1 = clean close_notify; <-1 = err. */
 intptr_t tls_read_plain(intptr_t h, uint8_t* out, intptr_t cap);
 intptr_t tls_write_plain(intptr_t h, const uint8_t* p, intptr_t len);
+intptr_t tls_queue_close_notify(intptr_t h);
 void     tls_send_close_notify(intptr_t h);
 
 /* ── Inspection ──────────────────────────────────────────────────────────── */

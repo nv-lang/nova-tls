@@ -115,6 +115,7 @@ extern "C" fn tls_read_plain(h CTlsHandle, out *mut u8, cap int) -> int
 // Зашифровать plaintext во внутренний буфер (слить tls_write_tls); n принятых.
 extern "C" fn tls_write_plain(h CTlsHandle, p *u8, len int) -> int
 // Поставить close_notify в исходящий буфер (идемпотентно).
+extern "C" fn tls_queue_close_notify(h CTlsHandle) -> int
 extern "C" fn tls_send_close_notify(h CTlsHandle) -> ()
 
 // ─── Inspection (после handshake) ────────────────────────────────────────────

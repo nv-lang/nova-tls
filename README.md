@@ -57,6 +57,29 @@ fn fetch(host str, port u16) Net -> Result[(), TlsError] {
 }
 ```
 
+## Server deadlines and duplex I/O
+
+Pass the connected socket from `listener.accept()` to `TlsStream.accept(tcp, config)`.
+Use `TlsStream.accept_until(tcp, config, deadline)` for an absolute `Monotonic`
+deadline. The function owns the TCP stream and TLS session until the handshake
+scope joins. It raises `Fail[TimeoutError]` on expiry and returns other failures
+as `Err(TlsError)`, including the original transport error in `TlsError.Net`.
+
+Use `consume (reader, writer) = stream.into_split()` after either handshake.
+Transfer each half once with `spawn consume reader` and `spawn consume writer`.
+The reader implements `read` and `read_bytes`. The writer implements `write`,
+`write_all` and `flush`. A waiting reader permits concurrent writes.
+
+- Closing the reader releases its share. The writer can keep sending.
+- `writer.finish()` sends `close_notify`, reports TLS and write errors and
+  releases the writer. `writer.close()` performs the same operation best effort.
+  The reader can still receive a reply. Apply a deadline when flushing may stall.
+- Writer abort and scope cleanup skip the TLS alert. The last half releases
+  the native session and TCP socket. Cancelling an in-flight socket wait can
+  abort the shared transport. Terminate both halves on that error.
+
+See [the loopback tests](src/duplex_test.nv) for both closing orders and cancellation.
+
 ## Which roots `SystemRoots` trusts (0.2.0)
 
 `VerificationMode.SystemRoots`, the default, loads the machine's trust anchors
@@ -105,7 +128,8 @@ nova-tls/
     ├── config.nv           ClientConfig / ServerConfig / VerificationMode / ClientCertMode
     ├── roots.nv            system_roots(): where SystemRoots takes its trust anchors
     ├── client.nv           TlsStream.connect (client handshake)
-    ├── server.nv           TlsStream.accept (server handshake)
+    ├── server.nv           TlsStream.accept / accept_until (server handshake)
+    ├── duplex.nv           TlsReadHalf / TlsWriteHalf
     ├── stream.nv           TlsStream (sans-I/O pump + io.Read/io.Write conformance)
     ├── *_test.nv           peer tests (same-module, positive)
     ├── neg/                EXPECT_COMPILE_ERROR fixtures (standalone CUs)

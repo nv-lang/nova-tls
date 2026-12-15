@@ -58,6 +58,31 @@ fn fetch(host str, port u16) Net -> Result[(), TlsError] {
 }
 ```
 
+## Срок рукопожатия и двусторонний обмен
+
+Передайте подключённый сокет из `listener.accept()` в `TlsStream.accept(tcp, config)`.
+Для абсолютного срока `Monotonic` используйте `TlsStream.accept_until(tcp, config, deadline)`.
+До завершения области рукопожатия функция владеет и сокетом, и сессией TLS.
+Истечение срока вызывает `Fail[TimeoutError]`. Остальные ошибки возвращаются
+как `Err(TlsError)`, включая исходную ошибку транспорта в `TlsError.Net`.
+
+После клиентского или серверного рукопожатия вызовите
+`consume (reader, writer) = stream.into_split()`. Передайте каждую половину
+в свою фибру через `spawn consume reader` и `spawn consume writer`. Читатель
+поддерживает `read` и `read_bytes`, писатель — `write`, `write_all` и `flush`.
+Пока читатель ждёт данные, писатель может отправлять их.
+
+- Закрытие читателя освобождает его долю владения. Писатель может продолжать отправку.
+- `writer.finish()` отправляет `close_notify`, сообщает об ошибках TLS и записи
+  и освобождает писателя. `writer.close()` делает то же самое с игнорированием
+  ошибки. Читатель по-прежнему может получить ответ. Задайте срок, если отправка
+  может задержаться.
+- При `writer.abort()` и автоматической очистке уведомление TLS пропускается.
+  Последняя половина освобождает сессию и сокет. Отмена начатого сетевого
+  ожидания может прервать общий транспорт. При такой ошибке завершите обе половины.
+
+В [тестах на loopback](src/duplex_test.nv) показаны оба порядка закрытия и отмена.
+
 ## Каким корням доверяет `SystemRoots` (0.2.0)
 
 `VerificationMode.SystemRoots`, режим по умолчанию, берёт корневые сертификаты
@@ -106,7 +131,8 @@ nova-tls/
     ├── config.nv           ClientConfig / ServerConfig / VerificationMode / ClientCertMode
     ├── roots.nv            system_roots(): where SystemRoots takes its trust anchors
     ├── client.nv           TlsStream.connect (client handshake)
-    ├── server.nv           TlsStream.accept (server handshake)
+    ├── server.nv           TlsStream.accept / accept_until (server handshake)
+    ├── duplex.nv           TlsReadHalf / TlsWriteHalf
     ├── stream.nv           TlsStream (sans-I/O pump + io.Read/io.Write conformance)
     ├── *_test.nv           peer tests (same-module, positive)
     ├── neg/                EXPECT_COMPILE_ERROR fixtures (standalone CUs)

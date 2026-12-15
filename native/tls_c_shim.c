@@ -1072,13 +1072,20 @@ nova_int tls_write_plain(intptr_t h, const uint8_t *p, nova_int len) {
     }
 }
 
-void tls_send_close_notify(intptr_t h) {
+nova_int tls_queue_close_notify(intptr_t h) {
     NovaTlsSession *s = (NovaTlsSession *)(intptr_t)h;
-    if (!s) { return; }
-    for (int i = 0; i < 4; i++) {
-        int rc = mbedtls_ssl_close_notify(&s->ssl);
-        if (rc != MBEDTLS_ERR_SSL_WANT_WRITE) { break; }
-    }
+    if (!s) { return TLS_ERR_BADARG; }
+    if (s->last_err_kind < 0) { return s->last_err_kind; }
+    /* The send BIO appends to memory and never waits on the transport. */
+    int rc = mbedtls_ssl_close_notify(&s->ssl);
+    if (rc == 0) { return TLS_ERR_OK; }
+    int code = _tls_classify(rc, &s->ssl);
+    _tls_set_err_from_rc(s, code, rc);
+    return code;
+}
+
+void tls_send_close_notify(intptr_t h) {
+    (void)tls_queue_close_notify(h);
 }
 
 /* ── Inspection (post-handshake) ──────────────────────────────────────────── */
@@ -1205,6 +1212,7 @@ nova_int tls_read_plain(intptr_t h, uint8_t *out, nova_int cap) {
 nova_int tls_write_plain(intptr_t h, const uint8_t *p, nova_int len) {
     (void)h; (void)p; (void)len; return TLS_ERR_UNSUPPORTED;
 }
+nova_int tls_queue_close_notify(intptr_t h) { (void)h; return TLS_ERR_UNSUPPORTED; }
 void tls_send_close_notify(intptr_t h) { (void)h; }
 
 nova_int tls_alpn(intptr_t h, uint8_t *out, nova_int cap) {

@@ -1,0 +1,262 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+module tls
+
+import std.io.{IoError}
+import std.net.{Net, TcpStream}
+
+// The engine lock protects mbedTLS, its error channel and its two BIO queues.
+// Only the output lock spans a transport write. No lock spans a transport read.
+type SplitSession {
+    handle CTlsHandle
+    engine Mutex
+    output Mutex
+    owners *mut AtomicInt
+    broken *mut AtomicBool
+}
+
+fn SplitSession.new(handle CTlsHandle) -> SplitSession {
+    mut owners = AtomicInt.new(2)
+    mut broken = AtomicBool.new(false)
+    SplitSession { handle, engine: Mutex.new(), output: Mutex.new(), owners: &owners, broken: &broken }
+}
+
+fn SplitSession @release() {
+    if @owners.fetch_sub(1) == 1 { tls_free(@handle) }
+}
+
+/// The sole reader of a split TLS connection. Closing it leaves the writer usable.
+export type TlsReadHalf consume {
+    priv consume tcp TcpStream
+    priv shared SplitSession
+    priv mut scratch []u8
+    priv mut eof bool
+}
+
+/// The sole application writer. Explicit close sends close_notify before TCP FIN.
+export type TlsWriteHalf consume {
+    priv consume tcp TcpStream
+    priv shared SplitSession
+    priv mut scratch []u8
+}
+
+fn TlsReadHalf.new(consume transport TcpStream, shared SplitSession, scratch []u8) -> TlsReadHalf =>
+    { tcp: transport, shared, scratch, eof: false }
+
+fn TlsWriteHalf.new(consume transport TcpStream, shared SplitSession, scratch []u8) -> TlsWriteHalf {
+    return TlsWriteHalf { tcp: transport, shared, scratch }
+}
+
+/// Transfer the two independent owners to separate fibers with spawn consume.
+/// A reader can send protocol records, so both owners need a transport share.
+export fn TlsStream consume @into_split() -> (TlsReadHalf, TlsWriteHalf) {
+    ro shared = SplitSession.new(@session)
+    consume outbound = @tcp.share()
+    return split_owners(TlsReadHalf.new(@tcp, shared, @scratch),
+                        TlsWriteHalf.new(outbound, shared, []u8.new()))
+}
+
+// Keep the moves in consume parameters, as in std.net.split_pair. Oracle
+// 0.1.16 cleans up local consume bindings before returning a tuple (#2328).
+fn split_owners(consume reader TlsReadHalf, consume writer TlsWriteHalf) -> (TlsReadHalf, TlsWriteHalf) =>
+    (reader, writer)
+
+fn split_drain(shared SplitSession, mut scratch []u8) -> Result[int, TlsError] {
+    consume guard = shared.engine.lock()
+    defer guard.unlock()
+    ro pending = tls_pending_out_len(shared.handle)
+    if pending == 0 { return Ok(0) }
+    scratch.resize(if pending > TLS_CHUNK { TLS_CHUNK } else { pending }, 0 as u8)
+    ro n = unsafe { tls_write_tls(shared.handle, scratch.ptr(), scratch.len()) }
+    if n <= 0 { return Err(shim_error(shared.handle, "write_tls")) }
+    Ok(n)
+}
+
+// Called with the output lock held. A short or cancelled transport write
+// leaves an unknown prefix on the wire. Never send a later record past it.
+fn split_flush_locked(mut tcp TcpStream, shared SplitSession, mut scratch []u8) Net -> Result[(), TlsError] {
+    if shared.broken.load() { return Err(TlsError.Internal("TLS output interrupted")) }
+    while true {
+        ro n = match split_drain(shared, scratch) {
+            Ok(count) => count
+            Err(e) => { return Err(e) }
+        }
+        if n == 0 { return Ok(()) }
+        shared.broken.store(true)
+        match tcp.write_all(scratch[0..n]) {
+            Ok(_) => { shared.broken.store(false) }
+            Err(e) => { return Err(TlsError.Net(e)) }
+        }
+    }
+    Ok(())
+}
+
+fn split_flush(mut tcp TcpStream, shared SplitSession, mut scratch []u8) Net -> Result[(), TlsError] {
+    consume guard = shared.output.lock()
+    defer guard.unlock()
+    split_flush_locked(tcp, shared, scratch)
+}
+
+fn split_encrypt(shared SplitSession, data []u8) -> Result[int, TlsError] {
+    consume guard = shared.engine.lock()
+    defer guard.unlock()
+    if tls_last_error_kind(shared.handle) < 0 { return Err(shim_error(shared.handle, "write_plain")) }
+    ro n = unsafe { tls_write_plain(shared.handle, data.ptr(), data.len()) }
+    if n < 0 { return Err(shim_error(shared.handle, "write_plain")) }
+    Ok(n)
+}
+
+fn TlsWriteHalf mut @write_step(data []u8) Net -> Result[int, TlsError] {
+    consume guard = @shared.output.lock()
+    defer guard.unlock()
+    if @shared.broken.load() { return Err(TlsError.Internal("TLS output interrupted")) }
+    ro n = match split_encrypt(@shared, data) {
+        Ok(count) => count
+        Err(e) => { return Err(e) }
+    }
+    match split_flush_locked(@tcp, @shared, @scratch) {
+        Ok(_) => Ok(n)
+        Err(e) => Err(e)
+    }
+}
+
+export fn TlsWriteHalf mut @write(data []u8) Net -> Result[int, IoError] {
+    match @write_step(data) {
+        Ok(n) => Ok(n)
+        Err(e) => Err(e.to_io_error("write"))
+    }
+}
+
+export fn TlsWriteHalf mut @flush() Net -> Result[(), IoError] {
+    match split_flush(@tcp, @shared, @scratch) {
+        Ok(_) => Ok(())
+        Err(e) => Err(e.to_io_error("flush"))
+    }
+}
+
+export fn TlsWriteHalf mut @write_all(data []u8) Net -> Result[(), TlsError] {
+    mut off = 0
+    while off < data.len() {
+        ro n = match @write_step(data[off..data.len()]) {
+            Ok(count) => count
+            Err(e) => { return Err(e) }
+        }
+        if n <= 0 { return Err(TlsError.Internal("write accepted 0 bytes")) }
+        off = off + n
+    }
+    Ok(())
+}
+
+fn split_feed(shared SplitSession, data []u8) -> Result[(), TlsError] {
+    consume guard = shared.engine.lock()
+    defer guard.unlock()
+    if tls_last_error_kind(shared.handle) < 0 { return Err(shim_error(shared.handle, "read_tls")) }
+    ro n = unsafe { tls_read_tls(shared.handle, data.ptr(), data.len()) }
+    if n != data.len() { return Err(shim_error(shared.handle, "read_tls")) }
+    Ok(())
+}
+
+type PlainStep value { count int, produced bool }
+
+fn split_decrypt(shared SplitSession, mut buf []u8) -> Result[PlainStep, TlsError] {
+    consume guard = shared.engine.lock()
+    defer guard.unlock()
+    if tls_last_error_kind(shared.handle) < 0 { return Err(shim_error(shared.handle, "read_plain")) }
+    ro before = tls_pending_out_len(shared.handle)
+    ro n = unsafe { tls_read_plain(shared.handle, buf.ptr(), buf.len()) }
+    if n < -1 { return Err(shim_error(shared.handle, "read_plain")) }
+    Ok(PlainStep { count: n, produced: tls_pending_out_len(shared.handle) > before })
+}
+
+fn TlsReadHalf mut @read_step(mut buf []u8) Net -> Result[int, TlsError] {
+    if @eof || buf.len() == 0 { return Ok(0) }
+    while true {
+        ro step = match split_decrypt(@shared, buf) {
+            Ok(result) => result
+            Err(e) => { return Err(e) }
+        }
+        if step.produced {
+            match split_flush(@tcp, @shared, @scratch) {
+                Ok(_) => {}
+                Err(e) => { return Err(e) }
+            }
+        }
+        if step.count > 0 { return Ok(step.count) }
+        if step.count == -1 { @eof = true; return Ok(0) }
+        @scratch.resize(TLS_CHUNK, 0 as u8)
+        ro n = match Net.read(@tcp, @scratch) {
+            Ok(count) => count
+            Err(e) => { return Err(TlsError.Net(e)) }
+        }
+        if n == 0 { return Err(TlsError.PeerMisbehaved("peer closed without close_notify (possible truncation)")) }
+        match split_feed(@shared, @scratch[0..n]) {
+            Ok(_) => {}
+            Err(e) => { return Err(e) }
+        }
+    }
+    Ok(0)
+}
+
+export fn TlsReadHalf mut @read(mut buf []u8) Net -> Result[int, IoError] {
+    match @read_step(buf) {
+        Ok(n) => Ok(n)
+        Err(e) => Err(e.to_io_error("read"))
+    }
+}
+
+export fn TlsReadHalf mut @read_bytes(max int) Net -> Result[[]u8, TlsError] {
+    mut buf []u8 = []u8.new()
+    buf.resize(max, 0 as u8)
+    match @read_step(buf) {
+        Ok(n) => { buf.truncate(n); Ok(buf) }
+        Err(e) => Err(e)
+    }
+}
+
+export fn TlsReadHalf consume @close() Net {
+    @shared.release()
+    @tcp.close()
+}
+
+export fn TlsReadHalf consume @cleanup(_outcome ScopeOutcome) Net { @close() }
+
+fn split_notify(shared SplitSession) -> Result[(), TlsError] {
+    consume guard = shared.engine.lock()
+    defer guard.unlock()
+    if tls_queue_close_notify(shared.handle) < 0 { return Err(shim_error(shared.handle, "close_notify")) }
+    Ok(())
+}
+
+fn split_finish(consume writer TlsWriteHalf) Net -> Result[(), TlsError] {
+    consume writer {
+        consume guard = writer.shared.output.lock()
+        defer guard.unlock()
+        if writer.shared.broken.load() { return Err(TlsError.Internal("TLS output interrupted")) }
+        match split_notify(writer.shared) {
+            Ok(_) => {}
+            Err(e) => { return Err(e) }
+        }
+        return split_flush_locked(writer.tcp, writer.shared, writer.scratch)
+    }
+}
+
+/// Send close_notify and report any TLS or transport write error.
+export fn TlsWriteHalf consume @finish() Net -> Result[(), TlsError] => split_finish(@)
+
+/// Best-effort graceful close, like TlsStream.close().
+export fn TlsWriteHalf consume @close() Net {
+    ro _sent = @finish().ok()
+}
+
+export fn TlsWriteHalf consume @abort() Net {
+    @shared.release()
+    shutdown_writer(@tcp)
+}
+
+// A failing Net handler must also release the transport share.
+fn shutdown_writer(consume tcp TcpStream) Net {
+    consume tcp {
+        ro _shutdown = tcp.shutdown().ok()
+    }
+}
+
+export fn TlsWriteHalf consume @cleanup(_outcome ScopeOutcome) Net { @abort() }
