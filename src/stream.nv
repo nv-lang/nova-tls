@@ -351,6 +351,7 @@ fn flush_out_idle(mut tcp TcpStream, session CTlsHandle, mut scratch []u8, idle 
 /// After a refusal, an error or a cancellation the stream stays broken:
 /// later writes fail with `TlsError.Internal`, `close()` sends no alert,
 /// and `abort()` releases it.
+#unstable
 export fn TlsStream mut @write_all_idle(data []u8, idle Duration) Net Time Fail[TimeoutError] -> Result[(), TlsError] {
     if @broken.load() { return Err(TlsError.Internal("TLS output interrupted")) }
     mut off = 0

@@ -80,6 +80,7 @@ export fn TlsStream.accept(consume stream TcpStream, config ServerConfig) Net ->
 /// Bound a server handshake by an absolute deadline. Both owners stay armed
 /// until the deadline scope has joined. A late timeout can only discard a
 /// non-owning pump result, never a successfully constructed TlsStream.
+#unstable
 export fn TlsStream.accept_until(consume stream TcpStream, config ServerConfig, deadline Monotonic) Net Time Fail[TimeoutError] -> Result[TlsStream, TlsError] {
     consume stream {
         ro session = match server_session(config) {

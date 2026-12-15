@@ -356,6 +356,14 @@ test "TLS duplex: deadline interrupts a backpressured server response and releas
 }
 
 test "TLS duplex: a parked write permits a concurrent read" {
+    check_duplex_progress(false)
+}
+
+test "TLS duplex: a parked idle-bounded write permits a concurrent read" {
+    check_duplex_progress(true)
+}
+
+fn check_duplex_progress(bounded bool) Net Time Fail[TimeoutError] {
     with Net = real_net() {
         ro ports = Chan[u16].new(1)
         supervised {
@@ -375,22 +383,34 @@ test "TLS duplex: a parked write permits a concurrent read" {
                 consume tcp = TcpStream.connect(SocketAddr.loopback(port))!!
                 ro cfg = ClientConfig.new("localhost").verification(VerificationMode.CustomRoots(fixture_cert()))
                 consume stream = must_tls(TlsStream.connect(tcp, cfg))
-                consume (reader, writer) = stream.into_split()
-                ro reading = Chan[int].new(1)
-                ro written = Chan[int].new(1)
-                supervised {
-                    spawn consume reader {
-                        ro _ready = reading.rx.recv()
-                        check_parked_reply(reader, written.tx)
+                duplex_progress_client(stream, bounded)
+            }
+        }
+    }
+}
+
+fn duplex_progress_client(consume stream TlsStream, bounded bool) Net Time {
+    consume (reader, writer) = stream.into_split()
+    ro reading = Chan[int].new(1)
+    ro written = Chan[int].new(1)
+    supervised {
+        spawn consume reader {
+            ro _ready = reading.rx.recv()
+            check_parked_reply(reader, written.tx)
+        }
+        spawn consume writer {
+            with Net = parked_write(reading.tx, written.rx) {
+                if bounded {
+                    ro sent = with Fail[TimeoutError] = |_e| { interrupt false } {
+                        writer.write_all_idle("ping".bytes(), 5.to_seconds())!!
+                        true
                     }
-                    spawn consume writer {
-                        with Net = parked_write(reading.tx, written.rx) {
-                            writer.write_all("ping".bytes())!!
-                        }
-                        writer.close()
-                    }
+                    assert(sent)
+                } else {
+                    writer.write_all("ping".bytes())!!
                 }
             }
+            writer.close()
         }
     }
 }

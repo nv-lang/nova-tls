@@ -3,7 +3,8 @@ module tls
 
 // TlsStream.write_all_idle: loopback only. The peer never leaves the machine.
 
-import std.net.{Net, NetError, TcpListener, TcpStream, SocketAddr, real_net}
+import std.net.{Net, TcpListener, TcpStream, SocketAddr, real_net}
+import std.runtime.sync.{AtomicIntCell}
 import std.time.duration
 import std.concurrency.nvchan.{Chan, ChanPair}
 
@@ -469,5 +470,164 @@ test "write_all_idle: halves split from a refused stream refuse to read, write a
                 ro _r = release.tx.send(1)
             }
         }
+    }
+}
+
+test "TLS half idle: a progressing transfer outlasts one budget" {
+    with Net = real_net() {
+        ro total = 64 * 1024
+        ro ports = Chan[u16].new(1)
+        ro received = Chan[DrainResult].new(1)
+        ro done = Chan[int].new(1)
+        supervised {
+            spawn { reading_peer(ports, total, received, done) }
+            spawn {
+                ro port = ports.rx.recv() ?? (0 as u16)
+                consume tcp = TcpStream.connect(SocketAddr.loopback(port as int))!!
+                consume stream = must_tls(TlsStream.connect(tcp, client_config()))
+                consume (reader, writer) = stream.into_split()
+                ro owners = reader.shared.owners
+                reader.close()
+                mut completed = AtomicInt.new(0)
+                ro data = filled(total, 7 as u8)
+                ro started = Monotonic.now()
+                ro sent = with Net = effect Net {
+                    write(transport TcpStream, piece []u8) -> Result[int, NetError] {
+                        with Net = real_net() {
+                            ro result = Net.write(transport, piece)
+                            if completed.fetch_add(1) < 7 { 80.to_millis().sleep() }
+                            result
+                        }
+                    }
+                } {
+                    with Fail[TimeoutError] = |_e| { interrupt false } {
+                        match writer.write_all_idle(data, 200.to_millis()) {
+                            Ok(_) => true
+                            Err(_) => false
+                        }
+                    }
+                }
+                ro elapsed = Monotonic.now().elapsed_since(started).millis()
+                writer.abort()
+                ro _d = done.tx.send(1)
+                ro got = received.rx.recv() ?? DrainResult { got: -1, wrong: -1 }
+                assert(owners.load() == 0)
+                assert(sent)
+                assert(completed.load() > 7 && elapsed > 200)
+                assert(got.got == total && got.wrong == 0)
+            }
+        }
+    }
+}
+
+fn fill_half(mut writer TlsWriteHalf, idle Duration) Net Time Fail[TimeoutError] -> int {
+    ro chunk = filled(64 * 1024, 7 as u8)
+    for i in 0..1024 {
+        match writer.write_all_idle(chunk, idle) {
+            Ok(_) => {}
+            Err(Net(Cancelled)) => { return 2 }
+            Err(e) => panic("unexpected write error: ${e.to_str()}")
+        }
+    }
+    0
+}
+
+test "TLS half idle: a deadline prevents retry and close_notify" {
+    check_half_interruption(false)
+}
+
+test "TLS half idle: external cancellation is distinct from timeout" {
+    check_half_interruption(true)
+}
+
+fn check_half_interruption(cancel bool) Net Time {
+    with Net = real_net() {
+        ro ports = Chan[u16].new(1)
+        ro release = Chan[int].new(1)
+        ro report = Chan[int].new(1)
+        supervised {
+            spawn { stalled_peer(ports, release, report) }
+            spawn {
+                ro port = ports.rx.recv() ?? (0 as u16)
+                consume tcp = TcpStream.connect(SocketAddr.loopback(port as int))!!
+                consume stream = must_tls(TlsStream.connect(tcp, client_config()))
+                consume (reader, writer) = stream.into_split()
+                ro owners = reader.shared.owners
+                assert(owners.load() == 2)
+                mut attempts = AtomicInt.new(0)
+                with Net = effect Net {
+                    write(transport TcpStream, data []u8) -> Result[int, NetError] {
+                        ro _a = attempts.fetch_add(1)
+                        with Net = real_net() { Net.write(transport, data) }
+                    }
+                    read(transport TcpStream, mut buf []u8) -> Result[int, NetError] {
+                        with Net = real_net() { Net.read(transport, buf) }
+                    }
+                    shutdown(transport TcpStream) -> Result[(), NetError] {
+                        with Net = real_net() { Net.shutdown(transport) }
+                    }
+                    close_stream(transport TcpStream) -> () {
+                        with Net = real_net() { Net.close_stream(transport) }
+                    }
+                } {
+                    ro token = CancelToken.new()
+                    ro route = AtomicIntCell.new(-1)
+                    ro unwound = AtomicIntCell.new(0)
+                    ro outcome = with Fail[TimeoutError] = |_e| { interrupt 1 } {
+                        with ResourceTrace = effect ResourceTrace {
+                            on_resource_enter(_label) -> () {}
+                            on_resource_exit(label, result, _duration, _overrun) -> () {
+                                if label == "TlsReadHalf" {
+                                    match result {
+                                        Failure(err) => {
+                                            if err is CancelError { ro _u = unwound.fetch_add(1) }
+                                        }
+                                        _ => ()
+                                    }
+                                }
+                            }
+                        } {
+                            supervised(cancel: token) {
+                                consume reader {
+                                    if cancel {
+                                        spawn { 100.to_millis().sleep(); token.cancel() }
+                                    }
+                                    ro idle = if cancel { 30.to_seconds() } else { 150.to_millis() }
+                                    ro status = fill_half(writer, idle)
+                                    route.store(status)
+                                }
+                            }
+                        }
+                        0
+                    }
+                    ro at_failure = attempts.load()
+                    ro refused_idle = with Fail[TimeoutError] = |_e| { interrupt false } {
+                        match writer.write_all_idle("retry".bytes(), 1.to_seconds()) {
+                            Err(Internal(_)) => true
+                            _ => false
+                        }
+                    }
+                    ro retry = writer.write_all("retry".bytes())
+                    ro finish = writer.finish()
+                    ro _r = release.tx.send(1)
+                    assert(refused_idle)
+                    assert(at_failure > 0 && attempts.load() == at_failure)
+                    assert(owners.load() == 0)
+                    assert(outcome == (if cancel { 0 } else { 1 }))
+                    if cancel {
+                        // A cancelled Net.write can return Cancelled or unwind the scope.
+                        if route.load() == 2 { assert(unwound.load() == 0) }
+                        else { assert(route.load() == -1 && unwound.load() == 1) }
+                    } else {
+                        assert(route.load() == -1 && unwound.load() == 0)
+                    }
+                    match retry { Err(e) => refused(e)
+                        Ok(_) => panic("retry succeeded") }
+                    match finish { Err(e) => refused(e)
+                        Ok(_) => panic("finish succeeded") }
+                }
+            }
+        }
+        assert((report.rx.recv() ?? -1) >= 0)
     }
 }

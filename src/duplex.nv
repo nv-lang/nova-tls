@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 module tls
 
+import std.time.duration.{Monotonic, Duration}
 import std.io.{IoError}
 import std.net.{Net, TcpStream}
 
@@ -29,6 +30,7 @@ fn SplitSession @release() {
 }
 
 /// The sole reader of a split TLS connection. Closing it leaves the writer usable.
+#unstable
 export type TlsReadHalf consume {
     priv consume tcp TcpStream
     priv shared SplitSession
@@ -37,6 +39,7 @@ export type TlsReadHalf consume {
 }
 
 /// The sole application writer. Explicit close sends close_notify before TCP FIN.
+#unstable
 export type TlsWriteHalf consume {
     priv consume tcp TcpStream
     priv shared SplitSession
@@ -52,6 +55,7 @@ fn TlsWriteHalf.new(consume transport TcpStream, shared SplitSession, scratch []
 
 /// Transfer the two independent owners to separate fibers with spawn consume.
 /// A reader can send protocol records, so both owners need a transport share.
+#unstable
 export fn TlsStream consume @into_split() -> (TlsReadHalf, TlsWriteHalf) {
     // A stream broken by a refused write_all_idle piece keeps ciphertext that
     // must not go out. Drop it before either half can flush it, and hand the
@@ -129,6 +133,7 @@ fn TlsWriteHalf mut @write_step(data []u8) Net -> Result[int, TlsError] {
     }
 }
 
+#unstable
 export fn TlsWriteHalf mut @write(data []u8) Net -> Result[int, IoError] {
     match @write_step(data) {
         Ok(n) => Ok(n)
@@ -136,6 +141,7 @@ export fn TlsWriteHalf mut @write(data []u8) Net -> Result[int, IoError] {
     }
 }
 
+#unstable
 export fn TlsWriteHalf mut @flush() Net -> Result[(), IoError] {
     match split_flush(@tcp, @shared, @scratch) {
         Ok(_) => Ok(())
@@ -143,6 +149,7 @@ export fn TlsWriteHalf mut @flush() Net -> Result[(), IoError] {
     }
 }
 
+#unstable
 export fn TlsWriteHalf mut @write_all(data []u8) Net -> Result[(), TlsError] {
     mut off = 0
     while off < data.len() {
@@ -152,6 +159,52 @@ export fn TlsWriteHalf mut @write_all(data []u8) Net -> Result[(), TlsError] {
         }
         if n <= 0 { return Err(TlsError.Internal("write accepted 0 bytes")) }
         off = off + n
+    }
+    Ok(())
+}
+
+// Serialize a single plaintext step with any protocol output from the reader.
+// split_encrypt and split_drain release the engine before the socket can park.
+fn split_write_idle_step(mut tcp TcpStream, shared SplitSession, mut scratch []u8,
+                         data []u8, idle Duration) Net Time Fail[TimeoutError] -> Result[int, TlsError] {
+    consume guard = shared.output.lock()
+    defer guard.unlock()
+    if shared.broken.load() { return Err(TlsError.Internal("TLS output interrupted")) }
+    ro accepted = match split_encrypt(shared, data) {
+        Ok(count) => count
+        Err(e) => { return Err(e) }
+    }
+    if accepted <= 0 { return Err(TlsError.Internal("write accepted 0 bytes")) }
+
+    // Only a fully drained step clears this mark. Timeout and cancellation
+    // can unwind through the socket call without returning a Result.
+    shared.broken.store(true)
+    while true {
+        ro n = match split_drain(shared, scratch) {
+            Ok(count) => count
+            Err(e) => { return Err(e) }
+        }
+        if n == 0 { break }
+        match supervised(deadline: Monotonic.now() + idle) { tcp.write_all(scratch[0..n]) } {
+            Ok(_) => {}
+            Err(e) => { return Err(TlsError.Net(e)) }
+        }
+    }
+    shared.broken.store(false)
+    Ok(accepted)
+}
+
+/// Write a ready buffer with a fresh idle budget per ciphertext socket write.
+/// Waiting for the output lock and encrypting do not spend this budget.
+/// After an interrupted write, abort the writer and close the reader.
+#unstable
+export fn TlsWriteHalf mut @write_all_idle(data []u8, idle Duration) Net Time Fail[TimeoutError] -> Result[(), TlsError] {
+    mut off = 0
+    while off < data.len() {
+        match split_write_idle_step(@tcp, @shared, @scratch, data[off..data.len()], idle) {
+            Ok(n) => { off += n }
+            Err(e) => { return Err(e) }
+        }
     }
     Ok(())
 }
@@ -208,6 +261,7 @@ fn TlsReadHalf mut @read_step(mut buf []u8) Net -> Result[int, TlsError] {
     Ok(0)
 }
 
+#unstable
 export fn TlsReadHalf mut @read(mut buf []u8) Net -> Result[int, IoError] {
     match @read_step(buf) {
         Ok(n) => Ok(n)
@@ -215,6 +269,7 @@ export fn TlsReadHalf mut @read(mut buf []u8) Net -> Result[int, IoError] {
     }
 }
 
+#unstable
 export fn TlsReadHalf mut @read_bytes(max int) Net -> Result[[]u8, TlsError] {
     mut buf []u8 = []u8.new()
     buf.resize(max, 0 as u8)
@@ -224,11 +279,13 @@ export fn TlsReadHalf mut @read_bytes(max int) Net -> Result[[]u8, TlsError] {
     }
 }
 
+#unstable
 export fn TlsReadHalf consume @close() Net {
     @shared.release()
     @tcp.close()
 }
 
+#unstable
 export fn TlsReadHalf consume @cleanup(_outcome ScopeOutcome) Net { @close() }
 
 fn split_notify(shared SplitSession) -> Result[(), TlsError] {
@@ -252,13 +309,16 @@ fn split_finish(consume writer TlsWriteHalf) Net -> Result[(), TlsError] {
 }
 
 /// Send close_notify and report any TLS or transport write error.
+#unstable
 export fn TlsWriteHalf consume @finish() Net -> Result[(), TlsError] => split_finish(@)
 
 /// Best-effort graceful close, like TlsStream.close().
+#unstable
 export fn TlsWriteHalf consume @close() Net {
     ro _sent = @finish().ok()
 }
 
+#unstable
 export fn TlsWriteHalf consume @abort() Net {
     @shared.release()
     shutdown_writer(@tcp)
@@ -271,4 +331,5 @@ fn shutdown_writer(consume tcp TcpStream) Net {
     }
 }
 
+#unstable
 export fn TlsWriteHalf consume @cleanup(_outcome ScopeOutcome) Net { @abort() }
