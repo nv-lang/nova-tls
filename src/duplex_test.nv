@@ -184,7 +184,7 @@ fn check_cancelled_write(consume reader TlsReadHalf, consume writer TlsWriteHalf
 
 fn cancel_split_read(consume reader TlsReadHalf, consume writer TlsWriteHalf) Net Time {
     mut timed_out = AtomicBool.new(false)
-    ro _result = with Fail[TimeoutError] = |_e| { timed_out.store(true); 0 } {
+    ro _result = with Fail[TimeoutError] = |_e| { timed_out.store(true); interrupt 0 } {
         supervised(timeout: 80.to_millis()) {
             ro _read = reader.read_bytes(1)
         }
@@ -251,7 +251,7 @@ fn cancel_streaming_response(consume reader TlsReadHalf, consume writer TlsWrite
     mut chunk []u8 = []u8.new()
     chunk.resize(65536, 7 as u8)
     mut expired = AtomicBool.new(false)
-    ro _result = with Fail[TimeoutError] = |_e| { expired.store(true); 0 } {
+    ro _result = with Fail[TimeoutError] = |_e| { expired.store(true); interrupt 0 } {
         supervised(timeout: 120.to_millis()) {
             saturate_writer(writer, chunk)
         }

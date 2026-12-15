@@ -42,7 +42,7 @@ fn stalled_handshake(deadline bool) Net Time {
                 }
             } {
                 if deadline {
-                    ro _timeout_projection = with Fail[TimeoutError] = |_e| { 0 } {
+                    ro _timeout_projection = with Fail[TimeoutError] = |_e| { interrupt 0 } {
                         supervised(timeout: 60.to_millis()) {
                             match TlsStream.connect(tcp, cfg) {
                                 Ok(consume unexpected) => { unexpected.close(); panic("peer never spoke TLS") }
@@ -97,7 +97,7 @@ fn stalled_tls_io(writing bool, deadline bool) Net Time {
             data.resize(64 * 1024, 7 as u8)
             ro started = Timestamp.now().unix_millis()
             if deadline {
-                ro _timeout_projection = with Fail[TimeoutError] = |_e| { 0 } {
+                ro _timeout_projection = with Fail[TimeoutError] = |_e| { interrupt 0 } {
                     supervised(timeout: 60.to_millis()) { run_stalled_io(stream, data, writing) }
                     1
                 }
@@ -202,7 +202,7 @@ fn controlled_graceful_close(deadline bool) Net Time {
                     }
                 } {
                     if deadline {
-                        ro _projection = with Fail[TimeoutError] = |_e| { 0 } {
+                        ro _projection = with Fail[TimeoutError] = |_e| { interrupt 0 } {
                             supervised(timeout: 60.to_millis()) { stream.close() }
                             1
                         }

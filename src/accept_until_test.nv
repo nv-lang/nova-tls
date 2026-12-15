@@ -32,7 +32,7 @@ test "accept_until: stalled ClientHello times out with one session exit and one 
                         }
                     } {
                         mut timed_out = AtomicBool.new(false)
-                        ro _result = with Fail[TimeoutError] = |_e| { timed_out.store(true); 0 } {
+                        ro _result = with Fail[TimeoutError] = |_e| { timed_out.store(true); interrupt 0 } {
                             ro cfg = ServerConfig.new(fixture_cert(), fixture_key())
                             match TlsStream.accept_until(tcp, cfg, Monotonic.now() + 80.to_millis()) {
                                 Ok(consume unexpected) => { unexpected.abort(); panic("no ClientHello") }

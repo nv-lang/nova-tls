@@ -100,7 +100,7 @@ const LEAK_LIVE_SLOPE_THRESHOLD_BYTES f64 = 60000.0
 // One address, bounded. TimeoutError at the scope's join gate and an
 // in-band Err (incl. Cancelled) both read as "this address did not answer".
 fn dial_one(addr SocketAddr) Net Time -> Option[TcpStream] {
-    with Fail[TimeoutError] = |_e| { None } {
+    with Fail[TimeoutError] = |_e| { interrupt None } {
         supervised(timeout: LEAK_LIVE_CONNECT_DEADLINE_MS.to_millis()) {
             match TcpStream.connect(addr) {
                 Ok(consume tcp) => Some(tcp)
@@ -148,7 +148,7 @@ fn leak_live_one(host str) Net Time Io -> bool {
                     }
                     Some(consume tcp) => {
                         ro cfg = ClientConfig.new(host)
-                        ro handshake = with Fail[TimeoutError] = |_e| { None } {
+                        ro handshake = with Fail[TimeoutError] = |_e| { interrupt None } {
                             supervised(timeout: LEAK_LIVE_HANDSHAKE_DEADLINE_MS.to_millis()) {
                                 match TlsStream.connect(tcp, cfg) {
                                     Ok(consume session) => Some(session)
