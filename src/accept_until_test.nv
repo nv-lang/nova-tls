@@ -1,0 +1,84 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+module tls
+
+import std.net.{Net, NetError, TcpListener, TcpStream, SocketAddr, real_net, mock_net}
+import std.time.duration
+import std.concurrency.nvchan.{Chan}
+
+test "accept_until: stalled ClientHello times out with one session exit and one socket close" {
+    with Net = real_net() {
+        ro ports = Chan[u16].new(1)
+        supervised {
+            spawn {
+                consume listener = TcpListener.bind(SocketAddr.loopback(0))!!
+                ro _sent = ports.tx.send(listener.local_port() as u16)
+                consume tcp = listener.accept()!!
+                listener.close()
+                mut exits = AtomicInt.new(0)
+                mut closes = AtomicInt.new(0)
+                with ResourceTrace = effect ResourceTrace {
+                    on_resource_enter(_label) -> () {}
+                    on_resource_exit(label, _outcome, _duration_ms, _overrun) -> () {
+                        if label == "NativeTlsSession" { ro _previous = exits.fetch_add(1) }
+                    }
+                } {
+                    with Net = effect Net {
+                        read(transport TcpStream, mut buf []u8) -> Result[int, NetError] {
+                            with Net = real_net() { Net.read(transport, buf) }
+                        }
+                        close_stream(transport TcpStream) -> () {
+                            ro _previous = closes.fetch_add(1)
+                            with Net = real_net() { Net.close_stream(transport) }
+                        }
+                    } {
+                        mut timed_out = AtomicBool.new(false)
+                        ro _result = with Fail[TimeoutError] = |_e| { timed_out.store(true); 0 } {
+                            ro cfg = ServerConfig.new(fixture_cert(), fixture_key())
+                            match TlsStream.accept_until(tcp, cfg, Monotonic.now() + 80.to_millis()) {
+                                Ok(consume unexpected) => { unexpected.abort(); panic("no ClientHello") }
+                                Err(e) => panic("expected TimeoutError, got ${e}")
+                            }
+                            1
+                        }
+                        assert(timed_out.load())
+                    }
+                }
+                assert(exits.load() == 1)
+                assert(closes.load() == 1)
+            }
+            spawn {
+                ro port = ports.rx.recv() ?? (0 as u16)
+                consume peer = TcpStream.connect(SocketAddr.loopback(port as int))!!
+                ro data = peer.read_bytes(1)!!
+                peer.close()
+                assert(data.len() == 0)
+            }
+        }
+    }
+}
+
+test "accept_until: transport errors survive handshake cleanup" {
+    mut closes = AtomicInt.new(0)
+    with Net = effect Net {
+        connect(addr SocketAddr) -> Result[TcpStream, NetError] {
+            with Net = mock_net() { Net.connect(addr) }
+        }
+        read(_transport TcpStream, mut _buf []u8) -> Result[int, NetError] {
+            Err(NetError.Cancelled)
+        }
+        close_stream(_transport TcpStream) -> () { ro _previous = closes.fetch_add(1) }
+    } {
+        consume tcp = TcpStream.connect(SocketAddr.loopback(0))!!
+        ro cfg = ServerConfig.new(fixture_cert(), fixture_key())
+        match TlsStream.accept_until(tcp, cfg, Monotonic.now() + 5.to_seconds()) {
+            Ok(consume unexpected) => { unexpected.abort(); panic("no ClientHello") }
+            Err(e) => {
+                match e {
+                    Net(Cancelled) => {}
+                    _ => panic("lost transport error: ${e}")
+                }
+            }
+        }
+    }
+    assert(closes.load() == 1)
+}

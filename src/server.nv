@@ -9,6 +9,7 @@
 module tls
 
 import std.net.{Net, TcpStream}
+import std.time.duration.{Monotonic}
 
 // Собрать эфемерный shim-конфиг из ServerConfig. На ошибке билдер освобождён.
 fn build_server_cfg(config ServerConfig) -> Result[CTlsCfgHandle, TlsError] {
@@ -47,33 +48,50 @@ fn build_server_cfg(config ServerConfig) -> Result[CTlsCfgHandle, TlsError] {
     Ok(c)
 }
 
-/// Server handshake на принятом `TcpStream` (владение забирается; на любой
-/// ошибке сокет закрывается внутри).
+fn server_session(config ServerConfig) -> Result[CTlsHandle, TlsError] {
+    ro c = match build_server_cfg(config) {
+        Err(e) => { return Err(e) }
+        Ok(cc) => cc
+    }
+    mut err int = 0
+    ro session = unsafe { tls_server_new(c, &err) }
+    if (session as int) == 0 { return Err(TlsError.from_shim(err, "server session")) }
+    Ok(session)
+}
+
+/// Server handshake на принятом TcpStream. При ошибке сокет закрывается внутри.
 #stable(since = "0.1")
 export fn TlsStream.accept(consume stream TcpStream, config ServerConfig) Net -> Result[TlsStream, TlsError] {
-    // Канон Plan 201 (D188-амендмент v3) — см. client.nv: блок владеет
-    // stream, `return Err(...)` закрывает сокет cleanup'ом exactly-once;
-    // успешный handshake выносит stream ПРЯМО в
-    // `return Ok(TlsStream.new(stream, session))` — ровно одно вхождение
-    // `stream`, аргументом consume-параметра `wrap`, дизарм в момент
-    // передачи владения. `mut session_out`/`ro s`/wrap-снаружи (v2-канон)
-    // больше не нужен.
     consume stream {
-        ro c = match build_server_cfg(config) {
-            Err(e) => { return Err(e) }        // cleanup закрывает stream
-            Ok(cc) => cc
+        ro session = match server_session(config) {
+            Ok(h) => h
+            Err(e) => { return Err(e) }
         }
-        mut err int = 0
-        ro session = unsafe { tls_server_new(c, &err) }
-        if (session as int) == 0 {
-            return Err(TlsError.from_shim(err, "server session"))
-        }
-        // Переиспользуемый ciphertext-скретч — см. client.nv/stream.nv banner
-        // ([M-187-sustained-live-tls-resource-death] фикс).
-        mut scratch []u8 = []u8.new()
-        // См. client.nv: pump по view-borrow; wrap — прямо в return.
         consume owned_session = NativeTlsSession.new(session) {
+            mut scratch []u8 = []u8.new()
             match pump_handshake(stream, session, scratch) {
+                Ok(_) => { return Ok(TlsStream.new(stream, owned_session.release(), scratch)) }
+                Err(e) => { return Err(e) }
+            }
+        }
+    }
+}
+
+/// Bound a server handshake by an absolute deadline. Both owners stay armed
+/// until the deadline scope has joined. A late timeout can only discard a
+/// non-owning pump result, never a successfully constructed TlsStream.
+export fn TlsStream.accept_until(consume stream TcpStream, config ServerConfig, deadline Monotonic) Net Time Fail[TimeoutError] -> Result[TlsStream, TlsError] {
+    consume stream {
+        ro session = match server_session(config) {
+            Ok(h) => h
+            Err(e) => { return Err(e) }
+        }
+        consume owned_session = NativeTlsSession.new(session) {
+            mut scratch []u8 = []u8.new()
+            ro result = supervised(deadline: deadline) {
+                pump_handshake(stream, session, scratch)
+            }
+            match result {
                 Ok(_) => { return Ok(TlsStream.new(stream, owned_session.release(), scratch)) }
                 Err(e) => { return Err(e) }
             }
