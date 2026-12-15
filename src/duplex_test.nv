@@ -182,7 +182,75 @@ fn check_cancelled_write(consume reader TlsReadHalf, consume writer TlsWriteHalf
     }
 }
 
+// 1 = NetError.Cancelled, 2 = NetError.Closed, 0 = anything else.
+const WRITE_CANCELLED int = 1
+const WRITE_CLOSED int = 2
+const WRITE_OTHER int = 0
+
+// Establish the runtime's answer independently of TLS, the way accept_until
+// and cancellation tests pin D442: the same deadline-interrupted read on a raw
+// socket share, then a write on that share. Oracle 0.1.16 reports Cancelled on
+// that write; after Nova #1862 Oracle 0.1.17 reports Closed. The peer stays
+// open until the caller has joined, so neither EOF nor a peer write can
+// satisfy the control.
+fn control_write_kind() Net Time -> int {
+    ro ports = Chan[u16].new(1)
+    ro release = Chan[int].new(1)
+    ro kinds = Chan[int].new(1)
+    supervised {
+        spawn {
+            consume listener = TcpListener.bind(SocketAddr.loopback(0))!!
+            ro _sent = ports.tx.send(listener.local_port() as u16)
+            consume peer = listener.accept()!!
+            listener.close()
+            ro _done = release.rx.recv()
+            peer.close()
+        }
+        spawn {
+            ro port = ports.rx.recv() ?? (0 as u16)
+            consume tcp = TcpStream.connect(SocketAddr.loopback(port as int))!!
+            consume other = tcp.share()
+            mut scratch []u8 = []u8.new()
+            scratch.resize(16, 7 as u8)
+            mut timed_out = AtomicBool.new(false)
+            ro _result = with Fail[TimeoutError] = |_e| { timed_out.store(true); interrupt 0 } {
+                supervised(timeout: 80.to_millis()) {
+                    ro _read = Net.read(tcp, scratch)
+                }
+                1
+            }
+            assert(timed_out.load())
+            ro kind = match Net.write(other, scratch) {
+                Err(Cancelled) => WRITE_CANCELLED
+                Err(Closed) => WRITE_CLOSED
+                _ => { panic("control transport reported neither Cancelled nor Closed after a cancelled read") }
+            }
+            // Let the listener side finish before this scope joins.
+            ro _released = release.tx.send(1)
+            tcp.close()
+            other.close()
+            ro _observed = kinds.tx.send(kind)
+        }
+    }
+    kinds.rx.recv() ?? WRITE_OTHER
+}
+
+// The sibling writer reports exactly the control transport's variant. A TLS
+// error, a bare success or the other transport variant is a failure.
+fn assert_mirrors_control(sent Result[(), TlsError], control int) {
+    assert(control != WRITE_OTHER)
+    ro kind = match sent {
+        Err(Net(Cancelled)) => WRITE_CANCELLED
+        Err(Net(Closed)) => WRITE_CLOSED
+        _ => WRITE_OTHER
+    }
+    if kind == WRITE_OTHER { panic("the sibling writer must report the transport error, not a TLS error or success") }
+    if kind != control { panic("the sibling writer must report the control transport's variant") }
+}
+
 fn cancel_split_read(consume reader TlsReadHalf, consume writer TlsWriteHalf) Net Time {
+    // The control runs first, on the runtime under test.
+    ro control = control_write_kind()
     mut timed_out = AtomicBool.new(false)
     ro _result = with Fail[TimeoutError] = |_e| { timed_out.store(true); interrupt 0 } {
         supervised(timeout: 80.to_millis()) {
@@ -191,14 +259,11 @@ fn cancel_split_read(consume reader TlsReadHalf, consume writer TlsWriteHalf) Ne
         1
     }
     reader.close()
-    // A cancelled Net.read aborts the underlying socket on both Oracle
-    // versions. The writer must observe that cancellation and release its share.
+    // A deadline-interrupted Net.read aborts the underlying socket. The writer
+    // must observe the transport's own error for that and release its share.
     ro sent = writer.write_all("after timeout".bytes())
     writer.abort()
-    match sent {
-        Err(Net(Cancelled)) => {}
-        _ => panic("expected transport cancellation on the sibling writer")
-    }
+    assert_mirrors_control(sent, control)
     assert(timed_out.load())
 }
 
