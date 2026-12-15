@@ -80,6 +80,23 @@ The reader implements `read` and `read_bytes`. The writer implements `write`,
 
 See [the loopback tests](src/duplex_test.nv) for both closing orders and cancellation.
 
+### Changes and boundaries in 0.3.3
+
+- Added `TlsStream.accept_until`, `TlsStream.into_split`, `TlsReadHalf` and
+  `TlsWriteHalf` (section above). Nothing already published in 0.3.2 changed
+  its signature or behaviour; `TlsStream.accept` keeps its `#stable(since = "0.1")`
+  contract. The new items carry no stability tier yet.
+- The split writer reports the transport's own error after a cancelled socket
+  read. Which variant that is belongs to the Nova runtime, not to this package:
+  Oracle 0.1.16 reports `NetError.Cancelled`, Oracle 0.1.17 reports
+  `NetError.Closed`. `duplex_test.nv` pins the expectation to a raw `TcpStream`
+  control run in the same process.
+- Requires a Nova compiler that has `std.time.duration.Monotonic` and
+  `supervised(deadline:)`; verified on Oracle 0.1.17 (Windows x86_64) with the
+  62 local tests plus the negative fixture. The live test
+  `stream_leak_live_test_slow.nv` (M-187) is part of the slow lane only and was
+  not run for this release.
+
 ## Which roots `SystemRoots` trusts (0.2.0)
 
 `VerificationMode.SystemRoots`, the default, loads the machine's trust anchors

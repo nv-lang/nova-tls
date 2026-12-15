@@ -83,6 +83,23 @@ fn fetch(host str, port u16) Net -> Result[(), TlsError] {
 
 В [тестах на loopback](src/duplex_test.nv) показаны оба порядка закрытия и отмена.
 
+### Изменения и границы в 0.3.3
+
+- Добавлены `TlsStream.accept_until`, `TlsStream.into_split`, `TlsReadHalf` и
+  `TlsWriteHalf` (раздел выше). Ничего из опубликованного в 0.3.2 не сменило
+  сигнатуру или поведение; `TlsStream.accept` сохраняет контракт
+  `#stable(since = "0.1")`. У новых элементов уровня стабильности ещё нет.
+- После отменённого чтения сокета разделённый писатель возвращает собственную
+  ошибку транспорта. Какой это вариант — решает рантайм Nova, а не пакет:
+  Oracle 0.1.16 даёт `NetError.Cancelled`, Oracle 0.1.17 даёт `NetError.Closed`.
+  `duplex_test.nv` привязывает ожидание к контролю на сыром `TcpStream`
+  в том же процессе.
+- Нужен компилятор Nova со `std.time.duration.Monotonic` и
+  `supervised(deadline:)`; проверено на Oracle 0.1.17 (Windows x86_64):
+  62 локальных теста и негативный fixture. Live-тест
+  `stream_leak_live_test_slow.nv` (M-187) входит только в slow-полосу и в этом
+  выпуске не запускался.
+
 ## Каким корням доверяет `SystemRoots` (0.2.0)
 
 `VerificationMode.SystemRoots`, режим по умолчанию, берёт корневые сертификаты
