@@ -65,6 +65,115 @@ test "trust: custom_roots — digest материала; пустой матер
     }
 }
 
+// ─── SystemRoots привязанного connect: ОДНА загрузка корней ─────────────────
+
+test "trust: snapshot системных корней — digest той же загрузки; цепочка уходит сессии" {
+    ro roots = tls_roots_snapshot_new()
+    assert((roots as int) != 0)
+    mut a []u8 = []u8.new()
+    a.resize(32, 0 as u8)
+    assert(unsafe { tls_roots_snapshot_digest(roots, a.ptr()) } > 0)
+    // Digest снимка = digest одноразовой формы: тот же загрузчик, тот же материал.
+    mut b []u8 = []u8.new()
+    b.resize(32, 0 as u8)
+    mut src int = 0
+    assert(unsafe { tls_system_roots_fingerprint(b.ptr(), &src) } == 0)
+    assert(digest_eq(a, b))
+    // Билдер забирает снимок; сессия строится на ЕГО цепочке (вторая загрузка
+    // хранилища не нужна) и сразу готова слать ClientHello.
+    ro c = tls_client_cfg_new()
+    assert((c as int) != 0)
+    assert(tls_cfg_verify_snapshot(c, roots) == 0)
+    ro sni = "example.com".bytes()
+    mut err int = 0
+    ro h = unsafe { tls_client_new(c, sni.ptr(), sni.len(), &err) }
+    assert((h as int) != 0)
+    assert(tls_wants_write(h) == 1)
+    tls_free(h)
+}
+
+test "trust: bound SystemRoots — сверка при каждом connect; та же цепочка верифицирует peer" {
+    with Net = real_net() {
+        ro ch_port = Channel[u16].new(1)
+        supervised(timeout: 15000.to_millis()) {
+            spawn {
+                consume lst = TcpListener.bind(SocketAddr.loopback(0))!!
+                ch_port.tx.send(lst.local_port())
+                // Первый клиент: digest испорчен — отказ ДО первого TLS-байта.
+                ro first = lst.accept()
+                consume conn = first!! {
+                    mut buf []u8 = []u8.new()
+                    buf.resize(4096, 0 as u8)
+                    ro n = match Net.read(conn, buf) {
+                        Ok(n)  => n
+                        Err(_) => -1
+                    }
+                    assert(n == 0)     // EOF без единого байта
+                }
+                // Второй клиент: digest верен — handshake доходит до верификации.
+                ro second = lst.accept()
+                mut conn2 = second!!
+                match TlsStream.accept(conn2, ServerConfig.new(fixture_cert(), fixture_key())) {
+                    Ok(consume tls) => { tls.close() }
+                    Err(_) => { }
+                }
+                lst.close()
+            }
+            spawn {
+                ro port = match ch_port.rx.recv() { Some(p) => p, None => 0 as u16 }
+                assert(port > 0)
+                ro bundle = match TrustBundle.system() {
+                    Ok(b)  => b
+                    Err(e) => panic("system bundle failed: ${e.to_str()}")
+                }
+                // НЕГатив: корни «сменились после startup» — digest не совпадает
+                // с текущим хранилищем. Сверка остаётся при каждом connect.
+                // Чужой digest (material фикстуры) при режиме SystemRoots —
+                // без правки общего буфера: fingerprint() у arrays shallow.
+                ro foreign = match TrustBundle.custom(fixture_cert()) {
+                    Ok(b)  => b
+                    Err(e) => panic("foreign bundle failed: ${e.to_str()}")
+                }
+                mut stale = ClientConfig.new("localhost")
+                stale.trust_bundle(bundle)
+                stale.trust_digest = foreign.fingerprint()
+                consume conn = TcpStream.connect(SocketAddr.loopback(port as int))!!
+                match TlsStream.connect(conn, stale) {
+                    Ok(consume tls) => {
+                        tls.close()
+                        panic("a changed root set must not complete the handshake")
+                    }
+                    Err(e) => {
+                        match e {
+                            Internal(m) => { assert(m.contains("root set changed since startup")) }
+                            _ => panic("expected Internal(binding identity), got ${e}")
+                        }
+                    }
+                }
+                // Позитив пути: digest совпал → соединение идёт в handshake, и
+                // self-signed фикстура отвергается ИМЕННО системными корнями
+                // (CertificateInvalid, не identity mismatch) — значит peer
+                // верифицировался загруженной один раз цепочкой.
+                mut bound = ClientConfig.new("localhost")
+                bound.trust_bundle(bundle)
+                consume conn = TcpStream.connect(SocketAddr.loopback(port as int))!!
+                match TlsStream.connect(conn, bound) {
+                    Ok(consume tls) => {
+                        tls.close()
+                        panic("a self-signed fixture must not be trusted by system roots")
+                    }
+                    Err(e) => {
+                        match e {
+                            CertificateInvalid(_) => { }
+                            _ => panic("expected CertificateInvalid, got ${e}")
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
 // ─── Интеграция: handshake через TrustBundle (custom_roots) ─────────────────
 
 test "trust: handshake с CustomRoots через TrustBundle — соединение проходит" {

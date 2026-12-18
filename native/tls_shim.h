@@ -47,6 +47,16 @@ intptr_t tls_system_roots_probe(intptr_t skip_mask, intptr_t* out_source,
  * handshake loads (per-cert DER, chain order); *out_source names the loader
  * source (1 OS / 2 bundle / 3 embedded). TLS_ERR_* on failure. */
 intptr_t tls_system_roots_fingerprint(uint8_t* out32, intptr_t* out_source);
+/* System roots loaded ONCE for a bound connect. The snapshot is owned by its
+ * caller until tls_cfg_verify_snapshot hands it to a builder; free it with
+ * tls_roots_snapshot_free on every other path. new: 0 = no source yielded a
+ * root. digest: copies the 32 bytes fixed at load, returns the root count (>0). */
+intptr_t tls_roots_snapshot_new(void);
+intptr_t tls_roots_snapshot_digest(intptr_t h, uint8_t* out32);
+void     tls_roots_snapshot_free(intptr_t h);
+/* The builder owns the snapshot from here (also on error): tls_client_new moves
+ * the loaded chain into the session instead of loading the store again. */
+intptr_t tls_cfg_verify_snapshot(intptr_t c, intptr_t snapshot);
 /* SHA-256 of custom trust material (custom_roots digest). */
 intptr_t tls_sha256(const uint8_t* data, intptr_t len, uint8_t* out32);
 intptr_t tls_cfg_verify_pem(intptr_t c, const uint8_t* pem, intptr_t len);

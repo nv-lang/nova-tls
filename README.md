@@ -13,6 +13,14 @@ a changed root set is a NEW identity — `ClientConfig @trust_bundle` makes the
 handshake refuse on mismatch instead of silently re-trusting), and
 `io.Read`/`io.Write` conformance on top of `std.net.TcpStream`.
 
+**Cost of a bound connect (system roots).** A config bound with
+`@trust_bundle` compares the machine's current root set with the digest fixed
+at startup on EVERY connect — that comparison is the binding. It reads the
+store once per connect: the roots are loaded and parsed a single time, the
+digest is taken from that loaded chain, and the same chain then verifies the
+peer. Nothing is cached between connects, so a root store changed after
+startup is still refused.
+
 Dial through an explicit route with `dial_tls(host, port, config)` — it reads
 the route from `config.proxy` (`ProxyMode.None` by default). `TlsStream.connect`
 accepts an already connected `TcpStream` and does no routing of its own.

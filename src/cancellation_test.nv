@@ -351,7 +351,7 @@ test "effect unwind frees native session and TCP exactly once during handshake a
                     consume tcp = TcpStream.connect(SocketAddr.loopback(0))!!
                     ro cfg = ClientConfig.new("localhost")
                     if closing {
-                        ro c = build_client_cfg(cfg)!!
+                        ro c = build_client_cfg(cfg, None)!!
                         mut err int = 0
                         ro name = "localhost".bytes()
                         ro session = unsafe { tls_client_new(c, name.ptr(), name.len(), &err) }
@@ -388,7 +388,7 @@ test "scope cleanup aborts without a ciphertext write" {
         close_stream(_stream TcpStream) -> () { closes += 1 }
     } {
         consume tcp = TcpStream.connect(SocketAddr.loopback(0))!!
-        ro c = build_client_cfg(ClientConfig.new("localhost"))!!
+        ro c = build_client_cfg(ClientConfig.new("localhost"), None)!!
         mut err int = 0
         ro name = "localhost".bytes()
         ro session = unsafe { tls_client_new(c, name.ptr(), name.len(), &err) }

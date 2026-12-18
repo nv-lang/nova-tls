@@ -110,8 +110,50 @@ static void handshake_policy(int pinned /* 0 = PKI/PEM roots, 1 = SPKI pin */,
     mbedtls_psa_crypto_free();
     assert(live_blocks == 0 && live_bytes == 0);
 }
+/* A bound connect loads the system roots once: the digest comes from the loaded
+ * chain and the builder hands that chain to the session. Every owner of the
+ * snapshot must release it, on each of its four exits. */
+static void assert_nothing_live(void) {
+    mbedtls_psa_crypto_free();
+    assert(live_blocks == 0 && live_bytes == 0);
+}
+static void snapshot_lifecycle(void) {
+    unsigned char a[32], b[32];
+    intptr_t err = 0, source = 0;
+    /* 1. Released by its caller. */
+    intptr_t rs = tls_roots_snapshot_new(); assert(rs);
+    assert(tls_roots_snapshot_digest(rs, a) > 0);
+    assert(tls_system_roots_fingerprint(b, &source) == 0);
+    assert(memcmp(a, b, 32) == 0); /* the one-shot form digests the same loader's chain */
+    tls_roots_snapshot_free(rs);
+    assert_nothing_live();
+    /* 2. Released by a builder that never became a session. */
+    intptr_t cc = tls_client_cfg_new();
+    assert(tls_cfg_verify_snapshot(cc, tls_roots_snapshot_new()) == 0);
+    tls_cfg_free(cc);
+    assert_nothing_live();
+    /* 3. Moved into a session. */
+    cc = tls_client_cfg_new();
+    assert(tls_cfg_verify_snapshot(cc, tls_roots_snapshot_new()) == 0);
+    intptr_t client = tls_client_new(cc, (const unsigned char *)"example.com", 11, &err);
+    assert(client);
+    tls_free(client);
+    assert_nothing_live();
+    /* 4. Consumed by a tls_client_new that fails before the move. */
+    cc = tls_client_cfg_new();
+    assert(tls_cfg_verify_snapshot(cc, tls_roots_snapshot_new()) == 0);
+    assert(tls_client_new(cc, (const unsigned char *)"bad name!", 9, &err) == 0);
+    assert(err == TLS_ERR_INVALID_SNI);
+    assert_nothing_live();
+    /* 5. A snapshot without roots is refused and still released. */
+    cc = tls_client_cfg_new();
+    assert(tls_cfg_verify_snapshot(cc, 0) == TLS_ERR_BADARG);
+    tls_cfg_free(cc);
+    assert_nothing_live();
+}
 int main(int argc, char **argv) {
     assert(argc == 2);
+    snapshot_lifecycle();
     size_t cert_len, key_len;
     unsigned char *cert = load_fixture(argv[1], "localhost_cert.pem", &cert_len);
     unsigned char *key = load_fixture(argv[1], "localhost_key.pem", &key_len);

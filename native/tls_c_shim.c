@@ -105,6 +105,7 @@ enum {
     NOVA_TLS_VERIFY_SYSTEM = 0,
     NOVA_TLS_VERIFY_PEM = 1,
     NOVA_TLS_VERIFY_PINNED = 2,
+    NOVA_TLS_VERIFY_SNAPSHOT = 3,   /* system roots already loaded: tls_roots_snapshot_new */
 };
 
 enum {
@@ -113,11 +114,25 @@ enum {
     NOVA_TLS_CLIENT_AUTH_REQUIRED = 2,
 };
 
+/* ── System roots, loaded once and verified once ───────────────────────────
+ * A bound connect must (1) compare the current root set's digest with the one
+ * fixed at startup and (2) verify the peer against that same root set. The
+ * snapshot is that one load: the digest is computed from the parsed chain, and
+ * the builder takes the chain over instead of loading the store a second time. */
+
+typedef struct NovaTlsRootsSnapshot {
+    mbedtls_x509_crt chain;   /* parsed system roots; moved out by tls_client_new */
+    int source;
+    int count;
+    unsigned char digest[32]; /* SHA-256 over every cert's DER in chain order */
+} NovaTlsRootsSnapshot;
+
 /* ── Config builder: ephemeral, consumed by tls_client_new/tls_server_new ── */
 
 typedef struct NovaTlsCfgBuilder {
     int is_server;
     int verify_mode;
+    NovaTlsRootsSnapshot *snapshot;                        /* owned once set; VERIFY_SNAPSHOT */
     unsigned char *roots_pem;   size_t roots_len;   /* CustomRoots PEM (+NUL) */
     unsigned char (*pins)[32]; size_t pin_count;    /* Pinned SPKI SHA-256 */
     char **alpn;                size_t alpn_count;   /* NULL-terminated on grow */
@@ -524,6 +539,8 @@ nova_int tls_cfg_client_auth_pem(intptr_t c, const uint8_t *roots, nova_int len,
 }
 
 static void _tls_cfg_free_fields(NovaTlsCfgBuilder *b) {
+    tls_roots_snapshot_free((intptr_t)b->snapshot);
+    b->snapshot = NULL;
     free(b->roots_pem);
     free(b->pins);
     if (b->alpn) {
@@ -703,28 +720,78 @@ nova_int tls_system_roots_probe(nova_int skip_mask, nova_int *out_source,
  * identity. A different root set later = a different identity (no silent
  * trust update). System roots: SHA-256 over every parsed cert's DER in chain
  * order, from the SAME loader the handshake uses. */
-nova_int tls_system_roots_fingerprint(uint8_t *out32, nova_int *out_source) {
-    if (!out32) { return TLS_ERR_BADARG; }
-    mbedtls_x509_crt chain;
-    mbedtls_x509_crt_init(&chain);
-    char buf[256] = {0};
+/* Load the machine's root set ONCE and digest what was loaded. Returns 0 when
+ * no source yields a root or on OOM. Free with tls_roots_snapshot_free, or let
+ * tls_cfg_verify_snapshot hand the roots to a session. */
+intptr_t tls_roots_snapshot_new(void) {
+    NovaTlsRootsSnapshot *rs = (NovaTlsRootsSnapshot *)calloc(1, sizeof(NovaTlsRootsSnapshot));
+    if (!rs) { return 0; }
+    mbedtls_x509_crt_init(&rs->chain);
+    char detail[256] = {0};
     int source = 0;
-    int n = _tls_load_system_roots(&chain, 0, &source, buf, sizeof(buf));
-    if (out_source) { *out_source = source; }
-    if (n <= 0) {
-        mbedtls_x509_crt_free(&chain);
-        return TLS_ERR_INTERNAL;
-    }
+    int n = _tls_load_system_roots(&rs->chain, 0, &source, detail, sizeof(detail));
+    rs->source = source;
+    rs->count = n > 0 ? n : 0;
     mbedtls_sha256_context ctx;
     mbedtls_sha256_init(&ctx);
     int rc = mbedtls_sha256_starts(&ctx, 0);
-    for (const mbedtls_x509_crt *c = &chain; c && rc == 0; c = c->next) {
+    for (const mbedtls_x509_crt *c = &rs->chain; c && c->raw.len && rc == 0; c = c->next) {
         rc = mbedtls_sha256_update(&ctx, c->raw.p, c->raw.len);
     }
-    if (rc == 0) { rc = mbedtls_sha256_finish(&ctx, out32); }
+    if (rc == 0) { rc = mbedtls_sha256_finish(&ctx, rs->digest); }
     mbedtls_sha256_free(&ctx);
-    mbedtls_x509_crt_free(&chain);
-    return rc == 0 ? TLS_ERR_OK : TLS_ERR_INTERNAL;
+    if (n <= 0 || rc != 0) {
+        tls_roots_snapshot_free((intptr_t)rs);
+        return 0;
+    }
+    return (intptr_t)rs;
+}
+
+/* Copy the snapshot's 32-byte digest to out32. Returns the root count (> 0) or
+ * TLS_ERR_BADARG. The digest is fixed at load and does not change afterwards. */
+nova_int tls_roots_snapshot_digest(intptr_t h, uint8_t *out32) {
+    NovaTlsRootsSnapshot *rs = (NovaTlsRootsSnapshot *)(intptr_t)h;
+    if (!rs || !out32) { return TLS_ERR_BADARG; }
+    memcpy(out32, rs->digest, 32);
+    return (nova_int)rs->count;
+}
+
+void tls_roots_snapshot_free(intptr_t h) {
+    NovaTlsRootsSnapshot *rs = (NovaTlsRootsSnapshot *)(intptr_t)h;
+    if (!rs) { return; }
+    mbedtls_x509_crt_free(&rs->chain); /* a no-op once tls_client_new moved the chain out */
+    free(rs);
+}
+
+/* The builder OWNS the snapshot from here, on success and on error alike, and
+ * frees it unless tls_client_new moves its chain into the session. */
+nova_int tls_cfg_verify_snapshot(intptr_t c, intptr_t snapshot) {
+    NovaTlsCfgBuilder *b = (NovaTlsCfgBuilder *)(intptr_t)c;
+    NovaTlsRootsSnapshot *rs = (NovaTlsRootsSnapshot *)(intptr_t)snapshot;
+    if (!b) {
+        tls_roots_snapshot_free(snapshot);
+        return TLS_ERR_BADARG;
+    }
+    if (!rs || rs->count <= 0) {
+        tls_roots_snapshot_free(snapshot);
+        return TLS_ERR_BADARG;
+    }
+    tls_roots_snapshot_free((intptr_t)b->snapshot);
+    b->snapshot = rs;
+    b->verify_mode = NOVA_TLS_VERIFY_SNAPSHOT;
+    return TLS_ERR_OK;
+}
+
+/* One-shot form for the startup call: load, digest, release. */
+nova_int tls_system_roots_fingerprint(uint8_t *out32, nova_int *out_source) {
+    if (!out32) { return TLS_ERR_BADARG; }
+    intptr_t h = tls_roots_snapshot_new();
+    if (!h) { return TLS_ERR_INTERNAL; }
+    NovaTlsRootsSnapshot *rs = (NovaTlsRootsSnapshot *)(intptr_t)h;
+    if (out_source) { *out_source = rs->source; }
+    memcpy(out32, rs->digest, 32);
+    tls_roots_snapshot_free(h);
+    return TLS_ERR_OK;
 }
 
 /* Digest of custom trust material (custom_roots: nonempty trust_ref +
@@ -788,6 +855,15 @@ intptr_t tls_client_new(intptr_t c, const uint8_t *sni, intptr_t sni_len, intptr
                 mbedtls_ssl_conf_authmode(&s->conf, MBEDTLS_SSL_VERIFY_REQUIRED);
                 rc = 0;
             }
+        } else if (b->verify_mode == NOVA_TLS_VERIFY_SNAPSHOT) {
+            /* Take over the chain the digest was computed from: the very roots
+             * that were just checked are the ones that verify the peer. */
+            mbedtls_x509_crt_free(&s->ca_chain);
+            s->ca_chain = b->snapshot->chain;
+            mbedtls_x509_crt_init(&b->snapshot->chain);
+            mbedtls_ssl_conf_ca_chain(&s->conf, &s->ca_chain, NULL);
+            mbedtls_ssl_conf_authmode(&s->conf, MBEDTLS_SSL_VERIFY_REQUIRED);
+            rc = 0;
         } else if (b->verify_mode == NOVA_TLS_VERIFY_PEM) {
             rc = mbedtls_x509_crt_parse(&s->ca_chain, b->roots_pem, b->roots_len);
             if (rc != 0) {
@@ -1163,6 +1239,14 @@ nova_int tls_system_roots_fingerprint(uint8_t *out32, nova_int *out_source) {
 }
 nova_int tls_sha256(const uint8_t *data, nova_int len, uint8_t *out32) {
     (void)data; (void)len; (void)out32; return TLS_ERR_UNSUPPORTED;
+}
+intptr_t tls_roots_snapshot_new(void) { return 0; }
+nova_int tls_roots_snapshot_digest(intptr_t h, uint8_t *out32) {
+    (void)h; (void)out32; return TLS_ERR_UNSUPPORTED;
+}
+void tls_roots_snapshot_free(intptr_t h) { (void)h; }
+nova_int tls_cfg_verify_snapshot(intptr_t c, intptr_t snapshot) {
+    (void)c; (void)snapshot; return TLS_ERR_UNSUPPORTED;
 }
 nova_int tls_cfg_verify_pem(intptr_t c, const uint8_t *pem, nova_int len) {
     (void)c; (void)pem; (void)len; return TLS_ERR_UNSUPPORTED;

@@ -62,6 +62,15 @@ extern "C" fn tls_system_roots_probe(skip int, out_source *mut int, detail *mut 
 // TrustBundle (0.33 «сервис» пп.2–3): startup-fingerprint корней (per-cert DER,
 // chain order) и digest произвольного custom-материала.
 extern "C" fn tls_system_roots_fingerprint(out32 *u8, out_source *mut int) -> int
+// Системные корни, загруженные ОДИН раз для привязанного connect: digest — из
+// уже разобранной цепочки, та же цепочка уходит сессии (владение — см.
+// tls_shim.h). new → 0 = ни один источник не дал корней.
+type CTlsRootsHandle(int)
+extern "C" fn tls_roots_snapshot_new() -> CTlsRootsHandle
+extern "C" fn tls_roots_snapshot_digest(h CTlsRootsHandle, out32 *u8) -> int
+extern "C" fn tls_roots_snapshot_free(h CTlsRootsHandle) -> ()
+// Билдер забирает snapshot (и на ошибке); tls_client_new переносит цепочку.
+extern "C" fn tls_cfg_verify_snapshot(c CTlsCfgHandle, snapshot CTlsRootsHandle) -> int
 extern "C" fn tls_sha256(data *u8, len int, out32 *u8) -> int
 // VerificationMode.CustomRoots — CA-bundle из PEM-байтов.
 extern "C" fn tls_cfg_verify_pem(c CTlsCfgHandle, pem *u8, len int) -> int

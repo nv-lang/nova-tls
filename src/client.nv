@@ -20,15 +20,58 @@ fn digest_eq(a []u8, b []u8) -> bool {
     true
 }
 
-// Собрать эфемерный shim-конфиг из ClientConfig. На ошибке билдер освобождён.
-fn build_client_cfg(config ClientConfig) -> Result[CTlsCfgHandle, TlsError] {
+// Освободить snapshot системных корней, если он был (владение — у вызывающего,
+// пока билдер его не забрал).
+fn free_roots(roots Option[CTlsRootsHandle]) {
+    match roots {
+        Some(r) => {
+            tls_roots_snapshot_free(r)
+            ()
+        }
+        None    => {}
+    }
+}
+
+// Системные корни для привязанного connect — ОДНА загрузка на соединение:
+// корни грузятся и парсятся один раз, digest считается по уже разобранной
+// цепочке и сверяется с зафиксированным при startup; при совпадении ТА ЖЕ
+// цепочка (не вторая загрузка хранилища) уходит в верификацию peer'а. Сверка
+// с текущим хранилищем остаётся при КАЖДОМ connect — снимок без повторной
+// проверки менял бы контракт (смена корней после startup = отказ).
+fn bound_system_roots(config ClientConfig) -> Result[CTlsRootsHandle, TlsError] {
+    ro roots = tls_roots_snapshot_new()
+    if (roots as int) == 0 {
+        return Err(TlsError.Internal("system roots could not be loaded"))
+    }
+    mut cur []u8 = []u8.new()
+    cur.resize(32, 0 as u8)
+    ro n = unsafe { tls_roots_snapshot_digest(roots, cur.ptr()) }
+    if n <= 0 {
+        tls_roots_snapshot_free(roots)
+        return Err(TlsError.from_shim(n, "binding identity check"))
+    }
+    if !digest_eq(cur, config.trust_digest) {
+        tls_roots_snapshot_free(roots)
+        return Err(TlsError.Internal(
+            "root set changed since startup: binding identity mismatch"))
+    }
+    Ok(roots)
+}
+
+// Собрать эфемерный shim-конфиг из ClientConfig. На ошибке билдер освобождён;
+// `roots` (если задан) уходит билдеру, а до того освобождается здесь.
+fn build_client_cfg(config ClientConfig, roots Option[CTlsRootsHandle]) -> Result[CTlsCfgHandle, TlsError] {
     ro c = tls_client_cfg_new()
     if (c as int) == 0 {
         // Q11-заглушка (mbedTLS не найден при сборке) или OOM в шиме.
+        free_roots(roots)
         return Err(TlsError.Internal("tls shim not built for this host"))
     }
     ro vrc = match config.verification {
-        SystemRoots => tls_cfg_verify_system(c)
+        SystemRoots => match roots {
+            Some(r) => tls_cfg_verify_snapshot(c, r)
+            None    => tls_cfg_verify_system(c)
+        }
         CustomRoots(pem) => unsafe { tls_cfg_verify_pem(c, pem.ptr(), pem.len()) }
         Pinned(hashes) => {
             if hashes.len() == 0 {
@@ -106,20 +149,15 @@ export fn TlsStream.connect(consume stream TcpStream, config ClientConfig) Net -
         // TrustBundle, материал верификации обязан совпасть с digest'ом,
         // зафиксированным при построении bundle (startup). Расхождение =
         // смена набора корней между startup и соединением = отказ, не
-        // тихое обновление доверия.
+        // тихое обновление доверия. Для SystemRoots корни загружаются ОДИН раз
+        // (bound_system_roots) и переходят в верификацию — см. комментарий там.
+        mut roots Option[CTlsRootsHandle] = None
         if config.trust_digest.len() > 0 {
             match config.verification {
                 SystemRoots => {
-                    mut cur []u8 = []u8.new()
-                    cur.resize(32, 0 as u8)
-                    mut src int = 0
-                    ro rc = unsafe { tls_system_roots_fingerprint(cur.ptr(), &src) }
-                    if rc != 0 {
-                        return Err(TlsError.from_shim(rc, "binding identity check"))
-                    }
-                    if !digest_eq(cur, config.trust_digest) {
-                        return Err(TlsError.Internal(
-                            "root set changed since startup: binding identity mismatch"))
+                    match bound_system_roots(config) {
+                        Ok(r)  => { roots = Some(r) }
+                        Err(e) => { return Err(e) }
                     }
                 }
                 CustomRoots(pem) => {
@@ -137,7 +175,7 @@ export fn TlsStream.connect(consume stream TcpStream, config ClientConfig) Net -
                 Pinned(_) => { }   // digest на пины не привязывается
             }
         }
-        ro c = match build_client_cfg(config) {
+        ro c = match build_client_cfg(config, roots) {
             Err(e) => { return Err(e) }        // cleanup закрывает stream
             Ok(cc) => cc
         }
