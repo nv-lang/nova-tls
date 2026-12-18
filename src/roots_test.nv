@@ -24,7 +24,7 @@ test "roots: the default source yields roots and names itself" {
 // The acceptance line of 0.2.0: on Windows the OS store is READ, not skipped. A
 // machine whose ROOT store is empty would fall through to the embedded list, and
 // this test would say so rather than pass on it.
-#cfg(target_os = "windows")
+#cfg(os.windows)
 test "roots: on Windows the OS store is the source, with roots in it" {
     ro info = must_roots(0)
     assert(info.source == RootsSource.OsStore)
@@ -34,7 +34,7 @@ test "roots: on Windows the OS store is the source, with roots in it" {
 
 // Outside Windows there is no OS store step: the first source is a bundle file,
 // or, on a system without one, the embedded list.
-#cfg(!target_os = "windows")
+#cfg(!os.windows)
 test "roots: outside Windows the OS store step yields nothing" {
     ro info = must_roots(0)
     assert(info.source != RootsSource.OsStore)
