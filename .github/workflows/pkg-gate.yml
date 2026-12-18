@@ -127,3 +127,8 @@ jobs:
         run: |
           test ! -f nova.override.toml || { echo "::error::nova.override.toml reached CI — it must stay gitignored"; exit 1; }
           "${GITHUB_WORKSPACE}/nova/nova-cli/target/release/nova" test src
+
+      - name: Concurrent PSA first use with the package archive
+        working-directory: pkg
+        timeout-minutes: 3
+        run: bash scripts/check-psa-parallel.sh

@@ -37,8 +37,8 @@ include_dirs = ["native/", "native/mbedtls/include"]
 libs         = ["mbedtls", "mbedx509", "mbedcrypto"]
 # lib_dirs (Plan 193 phase 2 gate-3, 2026-07-12): conventional drop-in location
 # for the mbedTLS static libs — either the auto-built vendor cache (default,
-# see vendor_src_dirs below) or a manually dropped-in prebuilt (`vcpkg
-# install mbedtls` into this dir, or copy from a system package; auto-build
+# see vendor_src_dirs below) or a prebuilt with the same vendored config
+# and mutex backend (auto-build
 # is skipped when the libs are already present here). Package-relative, so
 # it resolves identically standalone and as an external path-dep (base =
 # this nova.toml's own dir, not the consumer's — see
@@ -48,7 +48,7 @@ libs         = ["mbedtls", "mbedx509", "mbedcrypto"]
 # bare `libs` with NO `lib_dirs` skips the probe entirely and falls through
 # to the toolchain's default `-l` search, which hard-fails at link time
 # instead of degrading to SKIP).
-lib_dirs     = ["native/lib"]
+lib_dirs     = ["native/lib/threaded-v1"]
 # vendor_src_dirs (Plan 193 phase 2 gate-3, 2026-07-12): mbedTLS v3.6.2 is
 # vendored at native/mbedtls/ (include/ + library/, see
 # native/mbedtls/VENDORED.md — "vendored like other languages' native

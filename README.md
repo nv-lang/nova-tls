@@ -36,8 +36,8 @@ this package. mbedTLS v3.6.2 is vendored at `native/mbedtls/` (Plan 193 Ф.2
 gate-3, 2026-07-12 — see `native/mbedtls/VENDORED.md`) and self-builds on
 first `nova test`/`nova build` via the generic `[ffi] vendor_src_dirs`
 build-and-cache mechanism — no manual vcpkg/system install step required
-(a manually dropped-in prebuilt lib under `native/lib/` still works too and
-is used as-is, skipping the vendor build).
+(prebuilt archives must use this exact vendored configuration and mutex
+backend because threading changes the layout of mbedTLS contexts).
 
 Extracted from the Nova monorepo's `std/tls` (Plan 116 core design + Plan 195
 mbedTLS backend swap) into a standalone repository per
@@ -225,9 +225,8 @@ folder to repeat the package name (`module tls.tls`, import
 
 Requires the Nova toolchain (`nova` CLI + clang). No Rust/cargo, no manual
 mbedTLS install — mbedTLS self-builds from the vendored source at
-`native/mbedtls/` on first run (Plan 193 Ф.2 gate-3; drop a prebuilt
-`mbedtls`/`mbedx509`/`mbedcrypto` under `native/lib/` instead if you'd
-rather skip that one-time build, e.g. `vcpkg install mbedtls`).
+`native/mbedtls/` on first run (Plan 193 Ф.2 gate-3). The threaded build uses
+`native/lib/threaded-v1/`. Never copy old archives into this directory.
 
 ```sh
 # Boehm GC (mandatory Nova runtime dep) needs its own lib/include dirs —

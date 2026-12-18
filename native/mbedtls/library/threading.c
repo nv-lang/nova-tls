@@ -113,6 +113,35 @@ int (*mbedtls_mutex_unlock)(mbedtls_threading_mutex_t *) = threading_mutex_unloc
 #endif /* MBEDTLS_THREADING_PTHREAD */
 
 #if defined(MBEDTLS_THREADING_ALT)
+/* Nova Windows builds can enter TLS concurrently before any shim setup.
+ * Bind callbacks and global locks statically, as in the pthread backend. */
+#if defined(_WIN32)
+#define MUTEX_INIT = SRWLOCK_INIT
+static void srw_init(mbedtls_threading_mutex_t *m)
+{
+    InitializeSRWLock(m);
+}
+static void srw_free(mbedtls_threading_mutex_t *m)
+{
+    (void) m; /* SRW locks have no destructor. */
+}
+static int srw_lock(mbedtls_threading_mutex_t *m)
+{
+    if (!m) return MBEDTLS_ERR_THREADING_BAD_INPUT_DATA;
+    AcquireSRWLockExclusive(m);
+    return 0;
+}
+static int srw_unlock(mbedtls_threading_mutex_t *m)
+{
+    if (!m) return MBEDTLS_ERR_THREADING_BAD_INPUT_DATA;
+    ReleaseSRWLockExclusive(m);
+    return 0;
+}
+void (*mbedtls_mutex_init)(mbedtls_threading_mutex_t *) = srw_init;
+void (*mbedtls_mutex_free)(mbedtls_threading_mutex_t *) = srw_free;
+int (*mbedtls_mutex_lock)(mbedtls_threading_mutex_t *) = srw_lock;
+int (*mbedtls_mutex_unlock)(mbedtls_threading_mutex_t *) = srw_unlock;
+#else
 static int threading_mutex_fail(mbedtls_threading_mutex_t *mutex)
 {
     ((void) mutex);
@@ -128,6 +157,7 @@ void (*mbedtls_mutex_init)(mbedtls_threading_mutex_t *) = threading_mutex_dummy;
 void (*mbedtls_mutex_free)(mbedtls_threading_mutex_t *) = threading_mutex_dummy;
 int (*mbedtls_mutex_lock)(mbedtls_threading_mutex_t *) = threading_mutex_fail;
 int (*mbedtls_mutex_unlock)(mbedtls_threading_mutex_t *) = threading_mutex_fail;
+#endif
 
 /*
  * Set functions pointers and initialize global mutexes
