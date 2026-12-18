@@ -978,6 +978,14 @@ static int x509_get_crt_ext(unsigned char **p,
         crt->ext_types |= ext_type;
 
         switch (ext_type) {
+            case MBEDTLS_X509_EXT_NAME_CONSTRAINTS:
+                /* Validate on the selected path, including its trust anchor.
+                 * The presence bit distinguishes an empty value from absence. */
+                crt->name_constraints.p = *p;
+                crt->name_constraints.len = len;
+                *p = end_ext_octet;
+                break;
+
             case MBEDTLS_X509_EXT_BASIC_CONSTRAINTS:
                 /* Parse basic constraints */
                 if ((ret = x509_get_basic_constraints(p, end_ext_octet,
@@ -3124,6 +3132,8 @@ static void x509_crt_verify_name(const mbedtls_x509_crt *crt,
     *flags |= MBEDTLS_X509_BADCERT_CN_MISMATCH;
 }
 
+#include "nova_name_constraints.h"
+
 /*
  * Merge the flags for all certs in the chain, after calling callback
  */
@@ -3225,7 +3235,7 @@ static int x509_crt_verify_restartable_ca_cb(mbedtls_x509_crt *crt,
     }
 
     /* Merge end-entity flags */
-    ver_chain.items[0].flags |= ee_flags;
+    ver_chain.items[0].flags |= ee_flags | nova_check_constraints(&ver_chain, cn);
 
     /* Build final flags, calling callback on the way if any */
     ret = x509_crt_merge_flags_with_cb(flags, &ver_chain, f_vrfy, p_vrfy);

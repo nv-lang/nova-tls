@@ -48,7 +48,7 @@ libs         = ["mbedtls", "mbedx509", "mbedcrypto"]
 # bare `libs` with NO `lib_dirs` skips the probe entirely and falls through
 # to the toolchain's default `-l` search, which hard-fails at link time
 # instead of degrading to SKIP).
-lib_dirs     = ["native/lib/mbedtls-3.6.8-threaded"]
+lib_dirs     = ["native/lib/mbedtls-3.6.8-threaded-nc1"]
 # vendor_src_dirs (Plan 193 phase 2 gate-3, 2026-07-12): mbedTLS v3.6.8 is
 # vendored at native/mbedtls/ (include/ + library/, see
 # native/mbedtls/VENDORED.md — "vendored like other languages' native

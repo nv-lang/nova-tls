@@ -346,12 +346,29 @@ static void _tls_set_err_from_rc(NovaTlsSession *s, int kind, int rc) {
     _tls_set_err(s, kind, buf);
 }
 
+/* Returning a fatal callback error also enforces constraints in OPTIONAL
+ * mode, where mbedTLS otherwise tolerates verification flags. */
+static int _tls_constraints_cb(void *ctx, mbedtls_x509_crt *crt, int depth, uint32_t *flags) {
+    (void)crt;
+    (void)depth;
+    NovaTlsSession *s = (NovaTlsSession *)ctx;
+    if (*flags & MBEDTLS_X509_BADCERT_UNSUPPORTED_CONSTRAINTS) {
+        _tls_set_err(s, TLS_ERR_CERT_INVALID, "unsupported or malformed X.509 name constraints");
+    } else if (*flags & MBEDTLS_X509_BADCERT_NAME_CONSTRAINTS) {
+        _tls_set_err(s, TLS_ERR_CERT_INVALID, "X.509 name constraints violation");
+    } else {
+        return 0;
+    }
+    return MBEDTLS_ERR_X509_FATAL_ERROR;
+}
+
 /* Explicit pin-as-trust-anchor policy: a matching leaf SPKI replaces ONLY
  * CA trust. Hostname, validity and certificate profile remain mandatory.
  * REQUIRED verification rejects all flags left after this callback; NONE
  * would skip the callback entirely and OPTIONAL would ignore residual flags. */
 static int _tls_verify_pinned_cb(void *ctx, mbedtls_x509_crt *crt, int depth, uint32_t *flags) {
     NovaTlsSession *s = (NovaTlsSession *)ctx;
+    if (_tls_constraints_cb(ctx, crt, depth, flags)) { return MBEDTLS_ERR_X509_FATAL_ERROR; }
     if (depth != 0) {
         *flags &= ~MBEDTLS_X509_BADCERT_NOT_TRUSTED;
         return 0;
@@ -387,6 +404,7 @@ static nova_int _tls_step(NovaTlsSession *s) {
         if (rc == MBEDTLS_ERR_SSL_WANT_READ) { return TLS_ERR_OK; }
         if (rc == MBEDTLS_ERR_SSL_WANT_WRITE) { continue; }
         {
+            if (s->last_err_kind == TLS_ERR_CERT_INVALID) { return TLS_ERR_CERT_INVALID; }
             int code = _tls_classify(rc, &s->ssl);
             _tls_set_err_from_rc(s, code, rc);
             return code;
@@ -413,6 +431,7 @@ static int _tls_setup_common(NovaTlsSession *s, int endpoint) {
     if (rc != 0) { return rc; }
     rc = mbedtls_ssl_config_defaults(&s->conf, endpoint, MBEDTLS_SSL_TRANSPORT_STREAM, MBEDTLS_SSL_PRESET_DEFAULT);
     if (rc != 0) { return rc; }
+    mbedtls_ssl_conf_verify(&s->conf, _tls_constraints_cb, s);
     mbedtls_ssl_conf_rng(&s->conf, mbedtls_ctr_drbg_random, &s->ctr_drbg);
     /* D-блок B (plan 116, unchanged): TLS 1.2 accepted, 1.0/1.1 rejected by
      * design. TLS 1.3 is negotiated when both peers support it (mbedTLS

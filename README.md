@@ -180,6 +180,24 @@ browser would pass.
 macOS has no OS-store step (its keychain needs the Security framework); it reads
 `/etc/ssl/cert.pem`.
 
+## X.509 name constraints
+
+Nova applies IP and DNS `nameConstraints` from the selected trust anchor and
+each intermediate CA, whether critical or noncritical. Every relevant SAN
+on a subordinate certificate must pass, including names other than the
+connection target. Self-issued intermediates are exempt from checks on their
+own names. Their constraints still apply below them. A permitted IP range
+alone does not restrict DNS identities. To forbid DNS SANs, explicitly
+exclude DNS (the local profile treats an empty DNS exclusion or `.` as all DNS).
+
+IPv4 and IPv6 use contiguous masks. DNS uses ASCII labels, case-insensitive
+suffixes on label boundaries, and a leading dot for subdomains only. Under
+DNS constraints, wildcard SANs and legacy CN fallback are rejected.
+Unsupported constraint types (including URI, email and directoryName),
+malformed subtrees and excessive evaluation work fail closed on that path.
+Violations surface as `CertificateInvalid` during verification. Successfully
+loading a root bundle alone does not establish that a path will be accepted.
+
 ## Layout
 
 ```
@@ -226,7 +244,7 @@ folder to repeat the package name (`module tls.tls`, import
 Requires the Nova toolchain (`nova` CLI + clang). No Rust/cargo, no manual
 mbedTLS install — mbedTLS self-builds from the vendored source at
 `native/mbedtls/` on first run (Plan 193 Ф.2 gate-3). The threaded build uses
-`native/lib/mbedtls-3.6.8-threaded/`. Never copy old archives into this directory.
+`native/lib/mbedtls-3.6.8-threaded-nc1/`. Never copy old archives into this directory.
 
 ```sh
 # Boehm GC (mandatory Nova runtime dep) needs its own lib/include dirs —

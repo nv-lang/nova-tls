@@ -132,3 +132,8 @@ jobs:
         working-directory: pkg
         timeout-minutes: 3
         run: bash scripts/check-psa-parallel.sh
+
+      - name: X.509 constraints on trusted roots and intermediates
+        working-directory: pkg
+        timeout-minutes: 3
+        run: bash scripts/check-name-constraints.sh

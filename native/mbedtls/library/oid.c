@@ -289,6 +289,11 @@ static const oid_x509_ext_t oid_x509_ext[] =
         MBEDTLS_OID_X509_EXT_EXTENDED_KEY_USAGE,
     },
     {
+        OID_DESCRIPTOR(MBEDTLS_OID_NAME_CONSTRAINTS,
+                       "id-ce-nameConstraints", "Name Constraints"),
+        MBEDTLS_OID_X509_EXT_NAME_CONSTRAINTS,
+    },
+    {
         OID_DESCRIPTOR(MBEDTLS_OID_SUBJECT_ALT_NAME,
                        "id-ce-subjectAltName",
                        "Subject Alt Name"),

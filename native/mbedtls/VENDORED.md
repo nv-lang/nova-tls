@@ -13,6 +13,16 @@ and the static Windows SRW callbacks in library/threading.c on every upgrade.
 POSIX uses upstream pthreads. TLS 1.3 initializes shared PSA state during
 handshakes. Both backends must work before the first concurrent call.
 
+Nova also patches X.509 verification. Keep the OID entry in `library/oid.c`,
+the borrowed DER view and flags in `include/mbedtls/x509{_crt,}.h`, the
+parser and path check in `library/x509_crt.c` and `library/nova_name_constraints.h`.
+The latter implements the IP/DNS subset of RFC 5280 sections 4.2.1.10 and
+6.1, including locally trusted roots by explicit Nova policy. The budget
+is 100,000 subtree visits per path. Unsupported constraints reject the
+selected path even if noncritical. Changing the certificate layout requires
+a new archive directory. Run `bash scripts/check-name-constraints.sh` against
+the rebuilt Nova archive with OpenSSL 3 available for test certificates.
+
 Dropped: `3rdparty/` (Everest/p256-m — both disabled in the
 default config, not referenced by any compiled `.c`), `programs/`, `tests/`,
 `doxygen/`, `scripts/`, `visualc/`, `cmake/`, `docs/`, `framework/` — none of
@@ -25,7 +35,7 @@ Build: driven generically by `[ffi] vendor_src_dirs` in `nova.toml` — see
 that file's comments and `compiler-codegen/src/test_runner.rs`
 (`build_missing_vendor_ffi_libs`) in the main `nova` repo. First `nova test`
 (or any build consuming this package's `[ffi]`) compiles every `.c` directly
-under `library/` and archives the result into `native/lib/mbedtls-3.6.8-threaded/` under each name
+under `library/` and archives the result into `native/lib/mbedtls-3.6.8-threaded-nc1/` under each name
 declared in `[ffi] libs` (`mbedtls`, `mbedx509`, `mbedcrypto` — identical
 combined archives; static-lib member extraction only pulls objects needed to
 resolve outstanding externals, so duplicate content across the three
