@@ -23,3 +23,15 @@
 # Полное обоснование с числами — в `.gitattributes` репозитория `nova`.
 *.md            text eol=lf
 *.toml          text eol=lf
+
+# ОКОНЧАНИЯ СТРОК У СКРИПТОВ — LF.
+#
+# ЗАЧЕМ. Хук `scripts/githooks/pre-commit` собирает путь к стражу в переменную:
+# `ROOT="$(git rev-parse --show-toplevel)"`. Под `core.autocrlf=true` рабочая
+# копия приходит в CRLF, `\r` остаётся в значении, проверка
+# `[ -f "$ROOT/scripts/guards/…" ]` молча ложна — и страж пропускается, а хук
+# выходит зелёным. Замер 2026-12-18: после перевода той же копии в LF trace
+# показывает вызов стража, до — нет. То же правило, что `*.sh` и
+# `scripts/githooks/*` в `.gitattributes` репозитория `nova`.
+*.sh            text eol=lf
+scripts/githooks/*      text eol=lf

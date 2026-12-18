@@ -29,7 +29,6 @@ if git diff --cached --name-only | grep -q '^spec/decisions/'; then
     fi
   fi
 fi
-exit 0
 
 # 4) README пакета — ВСЕГДА пара en+ru (решение владельца 2026-08-03,
 #    doc-conventions #language; страж doc-conventions делает то же самое в nova).
@@ -50,3 +49,4 @@ ROOT="$(git rev-parse --show-toplevel)"
 if [ -f "$ROOT/scripts/guards/check-invariant-discipline.sh" ]; then
     bash "$ROOT/scripts/guards/check-invariant-discipline.sh" "$ROOT" HEAD || exit 1
 fi
+exit 0
