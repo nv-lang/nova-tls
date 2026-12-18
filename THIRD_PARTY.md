@@ -10,7 +10,7 @@ whoever thinks to look inside `native/`.
 - **Component**: the TLS implementation behind `TlsStream` / `ServerConfig`;
   compiled from source by the generic `[ffi] vendor_src_dirs` build-and-cache
   mechanism (see `nova.toml`).
-- **Vendored at**: `native/mbedtls/` (`include/` + `library/`), version **v3.6.2**
+- **Vendored at**: `native/mbedtls/` (`include/` + `library/`), version **v3.6.8**
   — see `native/mbedtls/VENDORED.md` for the exact source archive.
 - **License**: dual **Apache-2.0 OR GPL-2.0-or-later**, at the recipient's
   choice. Nova takes it under **Apache-2.0**.

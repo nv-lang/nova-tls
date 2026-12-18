@@ -17,7 +17,7 @@
 
 [package]
 name = "tls"
-version = "0.3.6"
+version = "0.3.7"
 description = "TLS client/server (cert-modes, mTLS, SPKI pinning) over mbedTLS — extracted from Nova's std/tls (Plan 193)"
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/nv-lang/nova-tls"
@@ -48,8 +48,8 @@ libs         = ["mbedtls", "mbedx509", "mbedcrypto"]
 # bare `libs` with NO `lib_dirs` skips the probe entirely and falls through
 # to the toolchain's default `-l` search, which hard-fails at link time
 # instead of degrading to SKIP).
-lib_dirs     = ["native/lib/threaded-v1"]
-# vendor_src_dirs (Plan 193 phase 2 gate-3, 2026-07-12): mbedTLS v3.6.2 is
+lib_dirs     = ["native/lib/mbedtls-3.6.8-threaded"]
+# vendor_src_dirs (Plan 193 phase 2 gate-3, 2026-07-12): mbedTLS v3.6.8 is
 # vendored at native/mbedtls/ (include/ + library/, see
 # native/mbedtls/VENDORED.md — "vendored like other languages' native
 # modules": Rust *-sys crates, not a system/vcpkg dependency). When the

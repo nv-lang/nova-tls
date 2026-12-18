@@ -33,7 +33,7 @@ identity `sha256:<hex>`; смена набора корней = НОВАЯ ident
 
 Бэкенд: [mbedTLS](https://www.trustedfirmware.org/projects/mbed-tls/) через
 тонкую C-прослойку (`native/tls_c_shim.c`) — чистый C, для сборки этого
-пакета Rust/cargo не нужен. mbedTLS v3.6.2 завендорен в `native/mbedtls/`
+пакета Rust/cargo не нужен. mbedTLS v3.6.8 завендорен в `native/mbedtls/`
 (план 193 Ф.2 gate-3, 2026-07-12 — см. `native/mbedtls/VENDORED.md`) и
 собирает себя сам при первом `nova test`/`nova build` через общий механизм
 сборки-с-кэшированием `[ffi] vendor_src_dirs` — ручная установка через
@@ -229,7 +229,7 @@ rev-3 `parent_dir.target`, которое заставляло доменную 
 Нужен тулчейн Nova (CLI `nova` + clang). Rust/cargo не нужен, ручная
 установка mbedTLS не нужна — mbedTLS собирает себя сам из завендоренных
 исходников в `native/mbedtls/` при первом запуске (план 193 Ф.2 gate-3). Сборка с поддержкой потоков
-использует `native/lib/threaded-v1/`. Не копируйте туда старые библиотеки.
+использует `native/lib/mbedtls-3.6.8-threaded/`. Не копируйте туда старые библиотеки.
 
 ```sh
 # Boehm GC (mandatory Nova runtime dep) needs its own lib/include dirs —
