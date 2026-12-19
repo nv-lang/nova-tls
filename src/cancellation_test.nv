@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 module tls
+import std.runtime.sync.{AtomicInt}
 
 import std.net.{Net, TcpListener, TcpStream, SocketAddr, NetError, real_net, mock_net}
 // Library Chan (std.concurrency.nvchan), NOT the compiler-intrinsic Channel:

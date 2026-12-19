@@ -22,6 +22,7 @@
 // через `TlsError @to_io_error` (Q3, зеркало TcpStream/NetError).
 
 module tls
+import std.runtime.sync.{AtomicBool}
 
 import std.io.{IoError}
 import std.net.{Net, TcpStream}
