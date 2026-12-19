@@ -53,8 +53,8 @@ const TLS_CHUNK int = 4 * 1024
 // Scope cleanup therefore frees it even when a handshake exits by an effect.
 type NativeTlsSession consume { handle CTlsHandle }
 fn NativeTlsSession.new(handle CTlsHandle) -> NativeTlsSession => { handle }
-fn NativeTlsSession consume @close() -> () { tls_free(@handle) }
-fn NativeTlsSession consume @release() -> CTlsHandle => @handle
+fn NativeTlsSession consume @close() -> () { tls_free(@handle); consume @ }
+fn NativeTlsSession consume @release() -> CTlsHandle { ro handle = @handle; consume @; handle }
 fn NativeTlsSession consume @cleanup(_outcome ScopeOutcome) -> () { @close() }
 
 /// Зашифрованный поток поверх `TcpStream`. MUST-CONSUME (D133): разряжается
@@ -470,6 +470,7 @@ fn graceful_close(consume stream TlsStream) Net {
 export fn TlsStream consume @abort() Net {
     @tcp.close()
     tls_free(@session)
+    consume @
 }
 
 /// Scope exit is always abort, including normal exit. Call close explicitly

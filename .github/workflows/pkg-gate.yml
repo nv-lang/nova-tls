@@ -15,11 +15,8 @@
 #     combination had been rotting unseen. The nova repository's flagship build
 #     broke on exactly that.
 #
-# WHY IT BUILDS THE COMPILER. A package repository holds no compiler, and
-# `nova test` needs one plus the runtime C tree. There is no published binary to
-# download yet, so the honest option is to build it from nova's main branch. The
-# cache makes that cheap after the first run. When a release binary exists, this
-# job replaces the build with a download and keeps everything else.
+# Use the same compiler, standard library and C runtime for each check.
+# Explicit receiver consumption requires the pinned Oracle 0.1.19 revision.
 #
 # THE OVERRIDE IS THE POINT. nova.override.toml is gitignored and never reaches
 # CI, so resolution here goes through the lock and the manifests -- which is
@@ -49,6 +46,7 @@ jobs:
         uses: actions/checkout@v4
         with:
           repository: nv-lang/nova
+          ref: 43b96324d66c087b52801f98694ddf9fc5f81373 # Oracle 0.1.19 integration
           submodules: recursive
           fetch-depth: 0
           path: nova

@@ -152,7 +152,7 @@ test "controlled TLS handshake, read and write cancellation and deadline" {
 // until the caller has joined, so a normal read or EOF cannot satisfy the test.
 type ReadProbe consume { priv consume tcp TcpStream }
 fn ReadProbe.new(consume transport TcpStream) -> ReadProbe { return ReadProbe { tcp: transport } }
-fn ReadProbe consume @close() Net { @tcp.close() }
+fn ReadProbe consume @close() Net { @tcp.close(); consume @ }
 fn ReadProbe consume @cleanup(_outcome ScopeOutcome) Net { @close() }
 
 fn observe_read(consume tcp TcpStream, mut returned AtomicInt) Net {

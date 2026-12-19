@@ -239,7 +239,7 @@ test "write_all_idle: a silent peer times the write out and nothing is written a
 // returned in band; 2 = unwound with CancelError at the consume scope's exit.
 type WriteProbe consume { priv consume tcp TcpStream }
 fn WriteProbe.new(consume transport TcpStream) -> WriteProbe { return WriteProbe { tcp: transport } }
-fn WriteProbe consume @close() Net { @tcp.close() }
+fn WriteProbe consume @close() Net { @tcp.close(); consume @ }
 fn WriteProbe consume @cleanup(_outcome ScopeOutcome) Net { @close() }
 
 fn raw_cancelled_write_class() Net Time -> int {

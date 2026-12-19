@@ -66,7 +66,10 @@ export fn TlsStream consume @into_split() -> (TlsReadHalf, TlsWriteHalf) {
     ro shared = SplitSession.new(@session, was_broken)
     if was_broken { shared.broken.store(true) }
     consume outbound = @tcp.share()
-    return split_owners(TlsReadHalf.new(@tcp, shared, @scratch),
+    consume inbound = @tcp
+    ro scratch = @scratch
+    consume @
+    return split_owners(TlsReadHalf.new(inbound, shared, scratch),
                         TlsWriteHalf.new(outbound, shared, []u8.new()))
 }
 
@@ -284,6 +287,7 @@ export fn TlsReadHalf mut @read_bytes(max int) Net -> Result[[]u8, TlsError] {
 export fn TlsReadHalf consume @close() Net {
     @shared.release()
     @tcp.close()
+    consume @
 }
 
 #unstable
@@ -323,6 +327,7 @@ export fn TlsWriteHalf consume @close() Net {
 export fn TlsWriteHalf consume @abort() Net {
     @shared.release()
     shutdown_writer(@tcp)
+    consume @
 }
 
 // A failing Net handler must also release the transport share.
