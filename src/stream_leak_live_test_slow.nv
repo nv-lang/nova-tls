@@ -92,7 +92,7 @@ const LEAK_LIVE_WORKERS int = 8
 // Whole-pool time budget: a worker takes no NEW job past this mark (belt
 // and braces — with concurrency the pool normally finishes well inside it;
 // one in-flight attempt may still overrun by up to addrs × ~134 s).
-const LEAK_LIVE_TIME_BUDGET_MS int = 300000
+const LEAK_LIVE_TIME_BUDGET_MS i64 = 300000
 // Looser than the loopback test (real-host variance) but still far below
 // that test's measured pre-fix rate (64094 bytes/iter) — see banner above.
 const LEAK_LIVE_SLOPE_THRESHOLD_BYTES f64 = 60000.0
@@ -177,7 +177,7 @@ fn leak_live_one(host str) Net Time Io -> bool {
 // Worker fiber: drain jobs until the queue closes (or the budget stops new
 // dials), report one result code per job. A named fn (not an inline closure
 // body) keeps the capture surface trivial for codegen.
-fn leak_live_worker(jobs ChanPair[str], results ChanPair[int], pool_started int) Net Time Io -> () {
+fn leak_live_worker(jobs ChanPair[str], results ChanPair[int], pool_started i64) Net Time Io -> () {
     mut draining = true
     while draining {
         match jobs.rx.recv() {
