@@ -311,9 +311,9 @@ fn saturate_writer(mut writer TlsWriteHalf, chunk []u8) Net {
 
 fn cancel_streaming_response(consume reader TlsReadHalf, consume writer TlsWriteHalf) Net Time {
     ro owners = reader.shared.owners
-    assert(owners.load() == 2)
+    assert(owners*.load() == 2)
     reader.close()
-    assert(owners.load() == 1)
+    assert(owners*.load() == 1)
     mut chunk []u8 = []u8.new()
     chunk.resize(65536, 7 as u8)
     mut expired = AtomicBool.new(false)
@@ -324,7 +324,7 @@ fn cancel_streaming_response(consume reader TlsReadHalf, consume writer TlsWrite
         1
     }
     writer.abort()
-    assert(owners.load() == 0)
+    assert(owners*.load() == 0)
     assert(expired.load())
 }
 

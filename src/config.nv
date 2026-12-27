@@ -15,7 +15,7 @@
 module tls
 
 /// Как проверять сертификат сервера (D-блок B плана 116).
-#stable(since = "0.1")
+#stable(since: "0.1")
 export type VerificationMode enum
     | SystemRoots                   // machine roots: OS store, else bundle, else Mozilla list (roots.nv) — default
     | CustomRoots([]u8)             // свой CA-bundle (PEM bytes) — private CA / corp PKI
@@ -24,7 +24,7 @@ export type VerificationMode enum
     // всегда (0.33 «сервис», пункты 1/2 постановки production-rework).
 
 /// Server-side режим аутентификации клиента (mTLS; D-блок B).
-#stable(since = "0.1")
+#stable(since: "0.1")
 export type ClientCertMode enum
     | NoClientAuth                  // без клиентской аутентификации (default)
     | Optional([]u8)                // запросить по CA-bundle (PEM), пустить и без серта
@@ -32,13 +32,13 @@ export type ClientCertMode enum
 
 /// Согласованная версия TLS (1.3 preferred, 1.2 accepted, 1.0/1.1 отвергаются
 /// by design; D-блок B).
-#stable(since = "0.1")
+#stable(since: "0.1")
 export type TlsVersion enum
     | Tls12
     | Tls13
 
 /// Lowercase-имя версии.
-#stable(since = "0.1")
+#stable(since: "0.1")
 export fn TlsVersion @to_str() -> str {
     match @ {
         Tls12 => "tls 1.2"
@@ -48,7 +48,7 @@ export fn TlsVersion @to_str() -> str {
 
 /// Версия из wire-кода шима (`tls_version`: 0x0303 / 0x0304); `None` — версия
 /// ещё не согласована или код неизвестен.
-#stable(since = "0.1")
+#stable(since: "0.1")
 export fn TlsVersion.from_wire(code int) -> Option[TlsVersion] {
     if code == 771 { Some(TlsVersion.Tls12) }        // 0x0303
     else if code == 772 { Some(TlsVersion.Tls13) }   // 0x0304
@@ -72,7 +72,7 @@ export type ProxyMode enum
 /// конструктор его требует (D-блок B: шим всегда шлёт SNI и проверяет имя).
 /// `client_cert_pem`/`client_key_pem` — клиентский серт для mTLS (пусто = без
 /// клиентской аутентификации; выставляется `@client_cert`).
-#stable(since = "0.1")
+#stable(since: "0.1")
 export type ClientConfig {
     server_name     str                 // SNI + hostname verification target
     alpn_protocols  []str               // [] = без ALPN; порядок = приоритет
@@ -84,7 +84,7 @@ export type ClientConfig {
 }
 
 /// Дефолтный клиент-конфиг: SystemRoots + ALPN `["http/1.1"]`, без mTLS.
-#stable(since = "0.1")
+#stable(since: "0.1")
 export fn ClientConfig.new(server_name str) -> ClientConfig => {
     server_name,
     alpn_protocols: ["http/1.1"],
@@ -100,7 +100,7 @@ export fn ClientConfig.new(server_name str) -> ClientConfig => {
 /// with_*-форма шаллоу-копировала бы неизменяемые поля, деля буфер со
 /// «старым» объектом (self-обман независимости, docs/nv-coding-style.md
 /// «Именование: with_* и методы-свойства») — канон mutate-in-place + `-> @`.
-#stable(since = "0.1")
+#stable(since: "0.1")
 export fn ClientConfig mut @alpn_protocols(protocols []str) -> @ {
     @alpn_protocols = protocols
 }
@@ -117,7 +117,7 @@ export fn ClientConfig mut @verification(mode VerificationMode) -> @ {
 }
 
 /// Мутирующее беглое свойство: клиентский серт для mTLS (цепочка PEM + приватный ключ PEM).
-#stable(since = "0.1")
+#stable(since: "0.1")
 export fn ClientConfig mut @client_cert(cert_pem []u8, key_pem []u8) -> @ {
     @client_cert_pem = cert_pem
     @client_key_pem = key_pem
@@ -151,7 +151,7 @@ export fn ClientConfig mut @trust_bundle(bundle TrustBundle) -> @ {
 
 /// Конфиг TLS-сервера: цепочка сертификатов + приватный ключ (PEM-байты;
 /// RSA/ECDSA/Ed25519 — парсит шим при `accept`).
-#stable(since = "0.1")
+#stable(since: "0.1")
 export type ServerConfig {
     cert_pem        []u8                // leaf + intermediates (PEM)
     key_pem         []u8                // приватный ключ (PEM)
@@ -160,7 +160,7 @@ export type ServerConfig {
 }
 
 /// Сервер-конфиг из PEM-пары; без ALPN, без клиентской аутентификации.
-#stable(since = "0.1")
+#stable(since: "0.1")
 export fn ServerConfig.new(cert_pem []u8, key_pem []u8) -> ServerConfig => {
     cert_pem,
     key_pem,
@@ -170,13 +170,13 @@ export fn ServerConfig.new(cert_pem []u8, key_pem []u8) -> ServerConfig => {
 
 /// Мутирующее беглое свойство: заменяет ALPN-список (см. `ClientConfig`
 /// — тот же довод против копирующей with_*-формы для кучевых полей).
-#stable(since = "0.1")
+#stable(since: "0.1")
 export fn ServerConfig mut @alpn_protocols(protocols []str) -> @ {
     @alpn_protocols = protocols
 }
 
 /// Мутирующее беглое свойство: режим клиентской аутентификации (mTLS).
-#stable(since = "0.1")
+#stable(since: "0.1")
 export fn ServerConfig mut @client_cert(mode ClientCertMode) -> @ {
     @client_cert = mode
 }

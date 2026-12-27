@@ -60,7 +60,7 @@ fn NativeTlsSession consume @cleanup(_outcome ScopeOutcome) -> () { @close() }
 /// Зашифрованный поток поверх `TcpStream`. MUST-CONSUME (D133): разряжается
 /// `consume @close()` / `consume @abort()` or scope cleanup; use-after-close = compile error. Structural
 /// `io.Read`/`io.Write` — `@read`/`@write`/`@flush`.
-#stable(since = "0.1")
+#stable(since: "0.1")
 export type TlsStream consume {
     priv consume tcp TcpStream   // underlying transport (владение забрано при handshake)
     priv session CTlsHandle      // owned native state, freed by abort
@@ -271,7 +271,7 @@ fn write_step(mut tcp TcpStream, session CTlsHandle, data []u8, mut scratch []u8
 /// (получен close_notify). **`io.Read` conformance**: ошибка — общий
 /// `io.IoError` (проекция `TlsError @to_io_error`); типизированная поверхность
 /// — `@read_bytes`/`@read_text` (`TlsError`).
-#stable(since = "0.1")
+#stable(since: "0.1")
 export fn TlsStream mut @read(mut buf []u8) Net -> Result[int, IoError] {
     // read_step flushes engine output; none may follow a refused piece.
     if @broken.load() { return Err(TlsError.Internal("TLS output interrupted").to_io_error("read")) }
@@ -283,7 +283,7 @@ export fn TlsStream mut @read(mut buf []u8) Net -> Result[int, IoError] {
 
 /// Записать префикс `data` (шифруется и уходит в сокет); `Ok(n)` принятых.
 /// **`io.Write` conformance** — см. `@read`.
-#stable(since = "0.1")
+#stable(since: "0.1")
 export fn TlsStream mut @write(data []u8) Net -> Result[int, IoError] {
     if @broken.load() { return Err(TlsError.Internal("TLS output interrupted").to_io_error("write")) }
     match write_step(@tcp, @session, data, @scratch) {
@@ -294,7 +294,7 @@ export fn TlsStream mut @write(data []u8) Net -> Result[int, IoError] {
 
 /// `io.Write` conformance: дослать накопленный ciphertext (обычно пусто —
 /// `@write` сливает сразу же).
-#stable(since = "0.1")
+#stable(since: "0.1")
 export fn TlsStream mut @flush() Net -> Result[(), IoError] {
     if @broken.load() { return Err(TlsError.Internal("TLS output interrupted").to_io_error("flush")) }
     match flush_out(@tcp, @session, @scratch) {
@@ -306,7 +306,7 @@ export fn TlsStream mut @flush() Net -> Result[(), IoError] {
 // ─── Типизированная (TlsError) поверхность ────────────────────────────────────
 
 /// Записать ВЕСЬ буфер (цикл по частичным записям).
-#stable(since = "0.1")
+#stable(since: "0.1")
 export fn TlsStream mut @write_all(data []u8) Net -> Result[(), TlsError] {
     if @broken.load() { return Err(TlsError.Internal("TLS output interrupted")) }
     mut off = 0
@@ -372,7 +372,7 @@ export fn TlsStream mut @write_all_idle(data []u8, idle Duration) Net Time Fail[
 }
 
 /// Прочитать до `max` байт как owned `[]u8` (пусто = чистый TLS-EOF).
-#stable(since = "0.1")
+#stable(since: "0.1")
 export fn TlsStream mut @read_bytes(max int) Net -> Result[[]u8, TlsError] {
     if @broken.load() { return Err(TlsError.Internal("TLS output interrupted")) }
     mut buf []u8 = []u8.new()
@@ -384,7 +384,7 @@ export fn TlsStream mut @read_bytes(max int) Net -> Result[[]u8, TlsError] {
 }
 
 /// Прочитать до `max` байт и декодировать как UTF-8.
-#stable(since = "0.1")
+#stable(since: "0.1")
 export fn TlsStream mut @read_text(max int) Net -> Result[str, TlsError] {
     match @read_bytes(max) {
         Ok(bytes) => {
@@ -400,7 +400,7 @@ export fn TlsStream mut @read_text(max int) Net -> Result[str, TlsError] {
 // ─── Инспекция (после handshake; чистый FFI-компьют, без Net) ────────────────
 
 /// Согласованный ALPN-протокол; `None` — ALPN не использовался.
-#stable(since = "0.1")
+#stable(since: "0.1")
 export fn TlsStream @alpn_negotiated() -> Option[str] {
     mut buf []u8 = []u8.new()
     buf.resize(64, 0 as u8)
@@ -415,12 +415,12 @@ export fn TlsStream @alpn_negotiated() -> Option[str] {
 }
 
 /// Версия протокола; `None` — ещё не согласована.
-#stable(since = "0.1")
+#stable(since: "0.1")
 export fn TlsStream @protocol_version() -> Option[TlsVersion] =>
     TlsVersion.from_wire(tls_version(@session))
 
 /// Имя cipher suite (напр. "TLS13_AES_256_GCM_SHA384"); "" до согласования.
-#stable(since = "0.1")
+#stable(since: "0.1")
 export fn TlsStream @cipher_suite() -> str {
     mut buf []u8 = []u8.new()
     buf.resize(128, 0 as u8)
@@ -433,7 +433,7 @@ export fn TlsStream @cipher_suite() -> str {
 
 /// DER сертификата peer'а с индексом `i` (0 = leaf); `None` — нет такого.
 /// Парсинг X.509 — вне V1 (`[M-116-peer-cert-parse]`).
-#stable(since = "0.1")
+#stable(since: "0.1")
 export fn TlsStream @peer_cert_der(i int) -> Option[[]u8] {
     // Два прохода: длина → копия (контракт «возврат = полная длина»).
     ro need = unsafe { tls_peer_cert_der(@session, i, 0 as *mut u8, 0) }
@@ -450,7 +450,7 @@ export fn TlsStream @peer_cert_der(i int) -> Option[[]u8] {
 /// Explicit graceful close. May park while flushing close_notify; supervise
 /// this call with a deadline when the peer is not trusted to keep reading.
 /// An effect unwind still aborts both resources through the owning scope.
-#stable(since = "0.1")
+#stable(since: "0.1")
 export fn TlsStream consume @close() Net { graceful_close(@) }
 
 fn graceful_close(consume stream TlsStream) Net {
@@ -475,5 +475,5 @@ export fn TlsStream consume @abort() Net {
 
 /// Scope exit is always abort, including normal exit. Call close explicitly
 /// when graceful peer notification is desired; cleanup must never park in I/O.
-#stable(since = "0.1")
+#stable(since: "0.1")
 export fn TlsStream consume @cleanup(_outcome ScopeOutcome) Net -> () { @abort() }

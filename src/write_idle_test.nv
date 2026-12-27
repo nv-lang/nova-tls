@@ -108,7 +108,7 @@ test "write_all_idle: a slow but progressing socket write outlasts the idle boun
                     // More writes completed than were slowed, each inside its budget.
                     assert(completions.load() > 7)
                     // Together they took longer than one budget allows.
-                    assert(elapsed > idle_millis)
+                    assert(elapsed > (idle_millis as i64))
                     assert(got.got == total && got.wrong == 0)
                 }
             }
@@ -445,7 +445,7 @@ test "write_all_idle: halves split from a refused stream refuse to read, write a
                     ro at_refusal = attempts.load()
                     consume (reader, writer) = stream.into_split()
                     ro owners = reader.shared.owners
-                    assert(owners.load() == 2)
+                    assert(owners*.load() == 2)
                     // Each call consumes its half; the outcomes are checked after.
                     ro read_result = reader.read_bytes(1)
                     ro write_result = writer.write_all("x".bytes())
@@ -465,7 +465,7 @@ test "write_all_idle: halves split from a refused stream refuse to read, write a
                     }
                     // No socket write was attempted by any of the three.
                     assert(attempts.load() == at_refusal)
-                    assert(owners.load() == 0)
+                    assert(owners*.load() == 0)
                     assert(attempts.load() == at_refusal)
                 }
                 ro _r = release.tx.send(1)
@@ -512,7 +512,7 @@ test "TLS half idle: a progressing transfer outlasts one budget" {
                 writer.abort()
                 ro _d = done.tx.send(1)
                 ro got = received.rx.recv() ?? DrainResult { got: -1, wrong: -1 }
-                assert(owners.load() == 0)
+                assert(owners*.load() == 0)
                 assert(sent)
                 assert(completed.load() > 7 && elapsed > 200)
                 assert(got.got == total && got.wrong == 0)
@@ -554,7 +554,7 @@ fn check_half_interruption(cancel bool) Net Time {
                 consume stream = must_tls(TlsStream.connect(tcp, client_config()))
                 consume (reader, writer) = stream.into_split()
                 ro owners = reader.shared.owners
-                assert(owners.load() == 2)
+                assert(owners*.load() == 2)
                 mut attempts = AtomicInt.new(0)
                 with Net = effect Net {
                     write(transport TcpStream, data []u8) -> Result[int, NetError] {
@@ -613,7 +613,7 @@ fn check_half_interruption(cancel bool) Net Time {
                     ro _r = release.tx.send(1)
                     assert(refused_idle)
                     assert(at_failure > 0 && attempts.load() == at_failure)
-                    assert(owners.load() == 0)
+                    assert(owners*.load() == 0)
                     assert(outcome == (if cancel { 0 } else { 1 }))
                     if cancel {
                         // A cancelled Net.write can return Cancelled or unwind the scope.

@@ -27,7 +27,7 @@ fn SplitSession.new(handle CTlsHandle, refused bool) -> SplitSession {
 }
 
 fn SplitSession @release() {
-    if @owners.fetch_sub(1) == 1 { tls_free(@handle) }
+    if @owners*.fetch_sub(1) == 1 { tls_free(@handle) }
 }
 
 /// The sole reader of a split TLS connection. Closing it leaves the writer usable.
@@ -64,7 +64,7 @@ export fn TlsStream consume @into_split() -> (TlsReadHalf, TlsWriteHalf) {
     ro was_broken = @broken.load()
     if was_broken { discard_out(@session, @scratch) }
     ro shared = SplitSession.new(@session, was_broken)
-    if was_broken { shared.broken.store(true) }
+    if was_broken { shared.broken*.store(true) }
     consume outbound = @tcp.share()
     consume inbound = @tcp
     ro scratch = @scratch
@@ -92,16 +92,16 @@ fn split_drain(shared SplitSession, mut scratch []u8) -> Result[int, TlsError] {
 // Called with the output lock held. A short or cancelled transport write
 // leaves an unknown prefix on the wire. Never send a later record past it.
 fn split_flush_locked(mut tcp TcpStream, shared SplitSession, mut scratch []u8) Net -> Result[(), TlsError] {
-    if shared.broken.load() { return Err(TlsError.Internal("TLS output interrupted")) }
+    if shared.broken*.load() { return Err(TlsError.Internal("TLS output interrupted")) }
     while true {
         ro n = match split_drain(shared, scratch) {
             Ok(count) => count
             Err(e) => { return Err(e) }
         }
         if n == 0 { return Ok(()) }
-        shared.broken.store(true)
+        shared.broken*.store(true)
         match tcp.write_all(scratch[0..n]) {
-            Ok(_) => { shared.broken.store(false) }
+            Ok(_) => { shared.broken*.store(false) }
             Err(e) => { return Err(TlsError.Net(e)) }
         }
     }
@@ -126,7 +126,7 @@ fn split_encrypt(shared SplitSession, data []u8) -> Result[int, TlsError] {
 fn TlsWriteHalf mut @write_step(data []u8) Net -> Result[int, TlsError] {
     consume guard = @shared.output.lock()
     defer guard.unlock()
-    if @shared.broken.load() { return Err(TlsError.Internal("TLS output interrupted")) }
+    if @shared.broken*.load() { return Err(TlsError.Internal("TLS output interrupted")) }
     ro n = match split_encrypt(@shared, data) {
         Ok(count) => count
         Err(e) => { return Err(e) }
@@ -173,7 +173,7 @@ fn split_write_idle_step(mut tcp TcpStream, shared SplitSession, mut scratch []u
                          data []u8, idle Duration) Net Time Fail[TimeoutError] -> Result[int, TlsError] {
     consume guard = shared.output.lock()
     defer guard.unlock()
-    if shared.broken.load() { return Err(TlsError.Internal("TLS output interrupted")) }
+    if shared.broken*.load() { return Err(TlsError.Internal("TLS output interrupted")) }
     ro accepted = match split_encrypt(shared, data) {
         Ok(count) => count
         Err(e) => { return Err(e) }
@@ -182,7 +182,7 @@ fn split_write_idle_step(mut tcp TcpStream, shared SplitSession, mut scratch []u
 
     // Only a fully drained step clears this mark. Timeout and cancellation
     // can unwind through the socket call without returning a Result.
-    shared.broken.store(true)
+    shared.broken*.store(true)
     while true {
         ro n = match split_drain(shared, scratch) {
             Ok(count) => count
@@ -194,7 +194,7 @@ fn split_write_idle_step(mut tcp TcpStream, shared SplitSession, mut scratch []u
             Err(e) => { return Err(TlsError.Net(e)) }
         }
     }
-    shared.broken.store(false)
+    shared.broken*.store(false)
     Ok(accepted)
 }
 
@@ -304,7 +304,7 @@ fn split_finish(consume writer TlsWriteHalf) Net -> Result[(), TlsError] {
     consume writer {
         consume guard = writer.shared.output.lock()
         defer guard.unlock()
-        if writer.shared.broken.load() { return Err(TlsError.Internal("TLS output interrupted")) }
+        if writer.shared.broken*.load() { return Err(TlsError.Internal("TLS output interrupted")) }
         match split_notify(writer.shared) {
             Ok(_) => {}
             Err(e) => { return Err(e) }

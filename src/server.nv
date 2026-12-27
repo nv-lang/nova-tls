@@ -60,7 +60,7 @@ fn server_session(config ServerConfig) -> Result[CTlsHandle, TlsError] {
 }
 
 /// Server handshake на принятом TcpStream. При ошибке сокет закрывается внутри.
-#stable(since = "0.1")
+#stable(since: "0.1")
 export fn TlsStream.accept(consume stream TcpStream, config ServerConfig) Net -> Result[TlsStream, TlsError] {
     consume stream {
         ro session = match server_session(config) {

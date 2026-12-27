@@ -22,7 +22,7 @@ import std.net.{NetError}
 /// # See Also
 ///
 /// - `[TlsStream]`, `[ClientConfig]`, `[ServerConfig]`
-#stable(since = "0.1")
+#stable(since: "0.1")
 export type TlsError enum
     | CertificateInvalid(str)       // валидация цепочки (детали текстом)
     | CertificateExpired
@@ -43,7 +43,7 @@ export type TlsError enum
 /// assert(TlsError.CertificateExpired.to_str() == "certificate expired")
 /// assert(TlsError.AlpnNoCommonProtocol.to_str() == "no common alpn protocol")
 /// ```
-#stable(since = "0.1")
+#stable(since: "0.1")
 export fn TlsError @to_str() -> str {
     match @ {
         CertificateInvalid(msg)     => "certificate invalid: ${msg}"
@@ -66,7 +66,7 @@ export fn TlsError @to_str() -> str {
 /// Build a typed `TlsError` from a shim TLS_ERR_* code + its detail text
 /// (`tls_last_error*` / `out_err` cell). Коды — контракт границы
 /// (native/tls_c_shim.c); неизвестный код → `Internal` (forward-compat).
-#stable(since = "0.1")
+#stable(since: "0.1")
 export fn TlsError.from_shim(kind int, msg str) -> TlsError {
     if kind == -3 { TlsError.CertificateInvalid(msg) }            // TLS_ERR_CERT_INVALID
     else if kind == -4 { TlsError.CertificateExpired }            // TLS_ERR_CERT_EXPIRED
@@ -88,7 +88,7 @@ export fn TlsError.from_shim(kind int, msg str) -> TlsError {
 /// в `InvalidData` — проекция нужна ТОЛЬКО для structural `io.Read`/`io.Write`
 /// конформанса `TlsStream`, не для отчётов; `@to_str()` отчитывается своими
 /// строками. `Net(e)` делегирует транспортной проекции.
-#stable(since = "0.1")
+#stable(since: "0.1")
 export fn TlsError @to_error_kind() -> ErrorKind {
     match @ {
         CertificateInvalid(_)       => ErrorKind.InvalidData
@@ -109,5 +109,5 @@ export fn TlsError @to_error_kind() -> ErrorKind {
 /// Build a shared `io.IoError` from this `TlsError` (Q3 projection + `op`).
 /// Backs `TlsStream`'s `io.Read`/`io.Write` conformance — точное зеркало
 /// `NetError @to_io_error` (std/net/error.nv).
-#stable(since = "0.1")
+#stable(since: "0.1")
 export fn TlsError @to_io_error(op str) -> IoError => IoError.new(@to_error_kind(), op)

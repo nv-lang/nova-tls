@@ -122,7 +122,7 @@ fn build_client_cfg(config ClientConfig, roots Option[CTlsRootsHandle]) -> Resul
 /// SNI обязателен (`config.server_name`, D-блок B); TCP-подключение делает
 /// вызывающий — TLS-слой не дублирует resolve/connect
 /// (`[M-116-connect-oneshot]`).
-#stable(since = "0.1")
+#stable(since: "0.1")
 export fn TlsStream.connect(consume stream TcpStream, config ClientConfig) Net -> Result[TlsStream, TlsError] {
     // Канон Plan 201 (D188-амендмент v3, «однократный вынос через
     // выражение»): блок ВЛАДЕЕТ stream — любой ранний `return Err(...)`
