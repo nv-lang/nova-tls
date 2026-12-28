@@ -8,7 +8,7 @@
 
 module tls
 
-import std.net.{Net, TcpListener, TcpStream, SocketAddr, real_net, mock_net}
+import std.net.{Net, TcpListener, TcpStream, SocketAddr, UdpSocket, NetError, real_net}
 
 // Прочитать HTTP-запрос/ответ до конца заголовков (для стороны «прокси»).
 fn read_head(conn TcpStream) Net -> []u8 {
@@ -45,7 +45,33 @@ test "proxy: конфиг по умолчанию — None (endpoint/secret ко
 }
 
 test "proxy Https: TLS-в-TLS не поддерживается транспортом — явный отказ ДО I/O" {
-    with Net = mock_net() {
+    with Net = effect Net {
+        tcp_bind(_addr SocketAddr) -> Result[TcpListener, NetError] => panic("unexpected Net.tcp_bind before HTTPS proxy refusal")
+        accept(_listener TcpListener) -> Result[TcpStream, NetError] => panic("unexpected Net.accept before HTTPS proxy refusal")
+        connect(_addr SocketAddr) -> Result[TcpStream, NetError] => panic("unexpected Net.connect before HTTPS proxy refusal")
+        read(_stream TcpStream, mut _buf []u8) -> Result[int, NetError] => panic("unexpected Net.read before HTTPS proxy refusal")
+        write(_stream TcpStream, _data []u8) -> Result[int, NetError] => panic("unexpected Net.write before HTTPS proxy refusal")
+        shutdown(_stream TcpStream) -> Result[(), NetError] => panic("unexpected Net.shutdown before HTTPS proxy refusal")
+        close_stream(_stream TcpStream) -> () => panic("unexpected Net.close_stream before HTTPS proxy refusal")
+        close_listener(_listener TcpListener) -> () => panic("unexpected Net.close_listener before HTTPS proxy refusal")
+        mark_split(_stream TcpStream) -> () => panic("unexpected Net.mark_split before HTTPS proxy refusal")
+        listener_local_port(_listener TcpListener) -> int => panic("unexpected Net.listener_local_port before HTTPS proxy refusal")
+        listener_local_addr(_listener TcpListener, mut _out []u8) -> () => panic("unexpected Net.listener_local_addr before HTTPS proxy refusal")
+        stream_local_port(_stream TcpStream) -> int => panic("unexpected Net.stream_local_port before HTTPS proxy refusal")
+        stream_peer_port(_stream TcpStream) -> int => panic("unexpected Net.stream_peer_port before HTTPS proxy refusal")
+        stream_local_addr(_stream TcpStream, mut _out []u8) -> () => panic("unexpected Net.stream_local_addr before HTTPS proxy refusal")
+        stream_peer_addr(_stream TcpStream, mut _out []u8) -> () => panic("unexpected Net.stream_peer_addr before HTTPS proxy refusal")
+        set_nodelay(_stream TcpStream, _on bool) -> () => panic("unexpected Net.set_nodelay before HTTPS proxy refusal")
+        set_keepalive(_stream TcpStream, _on bool) -> () => panic("unexpected Net.set_keepalive before HTTPS proxy refusal")
+        set_reuse_address(_listener TcpListener, _on bool) -> () => panic("unexpected Net.set_reuse_address before HTTPS proxy refusal")
+        udp_bind(_addr SocketAddr) -> Result[UdpSocket, NetError] => panic("unexpected Net.udp_bind before HTTPS proxy refusal")
+        send_to(_sock UdpSocket, _data []u8, _addr SocketAddr) -> Result[int, NetError] => panic("unexpected Net.send_to before HTTPS proxy refusal")
+        recv_from(_sock UdpSocket, mut _buf []u8, mut _sender []u8) -> Result[int, NetError] => panic("unexpected Net.recv_from before HTTPS proxy refusal")
+        close_socket(_sock UdpSocket) -> () => panic("unexpected Net.close_socket before HTTPS proxy refusal")
+        socket_local_port(_sock UdpSocket) -> int => panic("unexpected Net.socket_local_port before HTTPS proxy refusal")
+        socket_local_addr(_sock UdpSocket, mut _out []u8) -> () => panic("unexpected Net.socket_local_addr before HTTPS proxy refusal")
+        lookup(_host []u8, _port int) -> Result[[]SocketAddr, NetError] => panic("unexpected Net.lookup before HTTPS proxy refusal")
+    } {
         // The unsupported proxy mode must be refused before any socket I/O.
         ro ccfg = ClientConfig.new("localhost")
             .verification(VerificationMode.CustomRoots(fixture_cert()))
