@@ -47,6 +47,7 @@
 
 module tls
 
+import std.io.{real_io}
 import std.net.{Net, TcpStream, SocketAddr, resolve, real_net}
 import std.concurrency.nvchan.{Chan, ChanPair}
 import std.runtime.gc
@@ -198,7 +199,7 @@ fn leak_live_worker(jobs ChanPair[str], results ChanPair[int], pool_started i64)
 }
 
 test "SLOW: [M-187-sustained-live-tls-resource-death] live-host-pool TLS churn — GC-heap slope regression (real internet, no API quota)" {
-    with Time = tls_test_real_time(), Net = real_net() {
+    with Time = tls_test_real_time(), Net = real_net(), Io = real_io() {
         // Real blocking Net I/O runs inside a fiber (`spawn`/`supervised`) —
         // matches every other real-network call site in this codebase
         // (aggregator's live.nv, this package's own smoke tests); calling

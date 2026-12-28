@@ -66,6 +66,7 @@
 
 module tls
 
+import std.io.{real_io}
 import std.net.{Net, TcpListener, TcpStream, SocketAddr, real_net}
 import std.runtime.gc
 
@@ -77,7 +78,7 @@ const LEAK_SAMPLE_EVERY int = 100
 const LEAK_SLOPE_THRESHOLD_BYTES f64 = 35000.0
 
 test "SLOW: [M-187-sustained-live-tls-resource-death] loopback TLS churn — GC-heap slope regression" {
-    with Time = tls_test_real_time(), Net = real_net() {
+    with Time = tls_test_real_time(), Net = real_net(), Io = real_io() {
         mut sx f64 = 0.0
         mut sy f64 = 0.0
         mut sxy f64 = 0.0
