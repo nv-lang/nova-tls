@@ -58,7 +58,7 @@ fn reading_peer(ports ChanPair[u16], total int, received ChanPair[DrainResult], 
 }
 
 test "write_all_idle: a slow but progressing socket write outlasts the idle bound" {
-    with Net = real_net() {
+    with Time = tls_test_real_time(), Net = real_net() {
         ro total = 2 * 1024 * 1024
         ro idle_millis = 200
         ro ports = Chan[u16].new(1)
@@ -169,7 +169,7 @@ fn refused(e TlsError) {
 }
 
 test "write_all_idle: a silent peer times the write out and nothing is written after it" {
-    with Net = real_net() {
+    with Time = tls_test_real_time(), Net = real_net() {
         ro ports = Chan[u16].new(1)
         ro release = Chan[int].new(1)
         ro report = Chan[int].new(1)
@@ -316,7 +316,7 @@ type IdleOutcome value {
 }
 
 test "write_all_idle: an external cancel follows the control transport, not the idle deadline" {
-    with Net = real_net() {
+    with Time = tls_test_real_time(), Net = real_net() {
         ro control = raw_cancelled_write_class()
         ro ports = Chan[u16].new(1)
         ro release = Chan[int].new(1)
@@ -408,7 +408,7 @@ test "write_all_idle: an external cancel follows the control transport, not the 
 }
 
 test "write_all_idle: halves split from a refused stream refuse to read, write and finish" {
-    with Net = real_net() {
+    with Time = tls_test_real_time(), Net = real_net() {
         ro ports = Chan[u16].new(1)
         ro release = Chan[int].new(1)
         ro report = Chan[int].new(1)
@@ -475,7 +475,7 @@ test "write_all_idle: halves split from a refused stream refuse to read, write a
 }
 
 test "TLS half idle: a progressing transfer outlasts one budget" {
-    with Net = real_net() {
+    with Time = tls_test_real_time(), Net = real_net() {
         ro total = 64 * 1024
         ro ports = Chan[u16].new(1)
         ro received = Chan[DrainResult].new(1)
@@ -534,11 +534,15 @@ fn fill_half(mut writer TlsWriteHalf, idle Duration) Net Time Fail[TimeoutError]
 }
 
 test "TLS half idle: a deadline prevents retry and close_notify" {
-    check_half_interruption(false)
+    with Time = tls_test_real_time(), Net = real_net() {
+        check_half_interruption(false)
+    }
 }
 
 test "TLS half idle: external cancellation is distinct from timeout" {
-    check_half_interruption(true)
+    with Time = tls_test_real_time(), Net = real_net() {
+        check_half_interruption(true)
+    }
 }
 
 fn check_half_interruption(cancel bool) Net Time {

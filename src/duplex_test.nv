@@ -7,7 +7,7 @@ import std.time.duration
 import std.concurrency.nvchan.{Chan, ChanTx, ChanRx}
 
 test "TLS duplex: a parked reader permits writes and survives writer close" {
-    with Net = real_net() {
+    with Time = tls_test_real_time(), Net = real_net() {
         ro ports = Chan[u16].new(1)
         supervised {
             spawn {
@@ -67,7 +67,7 @@ fn parked_read(reading ChanTx[int], written ChanRx[int]) -> Effect[Net] {
 }
 
 test "TLS duplex: reader closes first, writer streams multiple records and finishes" {
-    with Net = real_net() {
+    with Time = tls_test_real_time(), Net = real_net() {
         ro ports = Chan[u16].new(1)
         supervised {
             spawn {
@@ -269,7 +269,7 @@ fn cancel_split_read(consume reader TlsReadHalf, consume writer TlsWriteHalf) Ne
 }
 
 test "TLS duplex: a cancelled socket read propagates cancellation to the writer" {
-    with Net = real_net() {
+    with Time = tls_test_real_time(), Net = real_net() {
         ro ports = Chan[u16].new(1)
         supervised {
             spawn {
@@ -329,7 +329,7 @@ fn cancel_streaming_response(consume reader TlsReadHalf, consume writer TlsWrite
 }
 
 test "TLS duplex: deadline interrupts a backpressured server response and releases both owners" {
-    with Net = real_net() {
+    with Time = tls_test_real_time(), Net = real_net() {
         ro ports = Chan[u16].new(1)
         ro release = Chan[int].new(1)
         supervised {
@@ -357,11 +357,15 @@ test "TLS duplex: deadline interrupts a backpressured server response and releas
 }
 
 test "TLS duplex: a parked write permits a concurrent read" {
-    check_duplex_progress(false)
+    with Time = tls_test_real_time(), Net = real_net() {
+        check_duplex_progress(false)
+    }
 }
 
 test "TLS duplex: a parked idle-bounded write permits a concurrent read" {
-    check_duplex_progress(true)
+    with Time = tls_test_real_time(), Net = real_net() {
+        check_duplex_progress(true)
+    }
 }
 
 fn check_duplex_progress(bounded bool) Net Time Fail[TimeoutError] {

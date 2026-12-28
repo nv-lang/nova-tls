@@ -1,0 +1,19 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+module tls
+
+import std.time.duration
+
+extern "C" fn time_sleep_ms(ms int) -> ()
+extern "C" fn time_wall_unix_ms() -> int
+extern "C" fn time_monotonic_ns() -> int
+extern "C" fn time_local_offset_sec() -> int
+
+// Match the standard Time default using the same scheduler and clocks.
+fn tls_test_real_time() -> Effect[Time] {
+    effect Time {
+        sleep(d Duration) -> () => time_sleep_ms(((d.nanos() + 999_999) / 1_000_000) as int)
+        now() -> Timestamp => time_wall_unix_ms().to_unix_millis()
+        now_monotonic() -> Monotonic => time_monotonic_ns().to_monotonic_nanos()
+        local_offset_sec() -> int => time_local_offset_sec()
+    }
+}

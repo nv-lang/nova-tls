@@ -7,7 +7,7 @@ import std.time.duration
 import std.concurrency.nvchan.{Chan}
 
 test "accept_until: stalled ClientHello times out with one session exit and one socket close" {
-    with Net = real_net() {
+    with Time = tls_test_real_time(), Net = real_net() {
         ro ports = Chan[u16].new(1)
         supervised {
             spawn {
@@ -60,7 +60,7 @@ test "accept_until: stalled ClientHello times out with one session exit and one 
 
 test "accept_until: transport errors survive handshake cleanup" {
     mut closes = AtomicInt.new(0)
-    with Net = effect Net {
+    with Time = tls_test_real_time(), Net = effect Net {
         connect(addr SocketAddr) -> Result[TcpStream, NetError] {
             with Net = mock_net() { Net.connect(addr) }
         }
@@ -85,7 +85,7 @@ test "accept_until: transport errors survive handshake cleanup" {
 }
 
 test "session survives handshake deadline and close timer cannot release twice" {
-    with Net = real_net() {
+    with Time = tls_test_real_time(), Net = real_net() {
         ro ports = Chan[u16].new(1)
         supervised {
             spawn {
@@ -139,7 +139,7 @@ test "session survives handshake deadline and close timer cannot release twice" 
 }
 
 test "blocked server flight consumes original deadline" {
-    with Net = real_net() {
+    with Time = tls_test_real_time(), Net = real_net() {
         ro ports = Chan[u16].new(1)
         supervised {
             spawn {

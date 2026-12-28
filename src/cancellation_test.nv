@@ -136,7 +136,7 @@ fn run_stalled_io(mut stream TlsStream, data []u8, writing bool) Net -> () {
 }
 
 test "controlled TLS handshake, read and write cancellation and deadline" {
-    with Net = real_net() {
+    with Time = tls_test_real_time(), Net = real_net() {
         for i in 0..5 {
             stalled_handshake(false)
             stalled_handshake(true)
@@ -313,7 +313,7 @@ fn controlled_graceful_close(deadline bool, expected_returns int) Net Time {
 }
 
 test "backpressured graceful close cancellation and deadline discharge exactly once" {
-    with Net = real_net() {
+    with Time = tls_test_real_time(), Net = real_net() {
         ro on_cancel = raw_cancel_returns(false)
         ro on_timeout = raw_cancel_returns(true)
         assert(on_cancel == on_timeout)
