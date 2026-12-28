@@ -48,6 +48,15 @@ mbedTLS backend swap) into a standalone repository per
 Public API is unchanged from `std.tls` — only the module path moved
 (`std.tls.*` -> `tls.*`; see "Module path" note below).
 
+## Upgrading to 0.5.0
+
+Upgrade the compiler, standard library and runtime together to
+`oracle-v0.1.20` before updating the `tls` dependency to `0.5.0`.
+The minor release adopts the incompatible D524 attribute syntax. In your
+own attributes, replace named arguments such as `#stable(since = "0.1")`
+with `#stable(since: "0.1")`. For a method on a raw-pointer receiver, dereference it explicitly,
+as in `shared.broken*.load()`.
+
 ## Usage
 
 ```nova
