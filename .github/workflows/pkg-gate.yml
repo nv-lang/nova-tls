@@ -46,7 +46,7 @@ jobs:
         uses: actions/checkout@v4
         with:
           repository: nv-lang/nova
-          ref: 7c33203f07b4846970e4eba488b6ca8bdea54135
+          ref: d57855fb8130c054216773617a1941c4e9025504
           submodules: recursive
           fetch-depth: 0
           path: nova
